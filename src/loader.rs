@@ -1,17 +1,45 @@
 use crate::archive::CbzArchive;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 enum WorkerCmd {
-    Open(PathBuf),
-    LoadPage(usize),
+    Open { generation: u64, path: PathBuf },
+    LoadPage { generation: u64, index: usize },
 }
 
 pub enum WorkerEvent {
-    Opened { path: PathBuf, total_pages: usize },
-    PageReady { index: usize, image: egui::ColorImage },
-    Error(String),
+    Opened {
+        generation: u64,
+        path: PathBuf,
+        total_pages: usize,
+    },
+    PageReady {
+        generation: u64,
+        index: usize,
+        image: egui::ColorImage,
+    },
+    OpenError {
+        generation: u64,
+        message: String,
+    },
+    PageError {
+        generation: u64,
+        index: usize,
+        message: String,
+    },
+}
+
+impl WorkerEvent {
+    pub fn generation(&self) -> u64 {
+        match self {
+            Self::Opened { generation, .. }
+            | Self::PageReady { generation, .. }
+            | Self::OpenError { generation, .. }
+            | Self::PageError { generation, .. } => *generation,
+        }
+    }
 }
 
 pub struct PageLoader {
@@ -26,33 +54,81 @@ impl PageLoader {
 
         thread::spawn(move || {
             let mut archive: Option<CbzArchive> = None;
+            let mut current_gen: u64 = 0;
+            let mut pending: VecDeque<WorkerCmd> = VecDeque::new();
 
-            while let Ok(cmd) = cmd_rx.recv() {
+            loop {
+                if pending.is_empty() {
+                    match cmd_rx.recv() {
+                        Ok(cmd) => pending.push_back(cmd),
+                        Err(_) => break,
+                    }
+                }
+
+                // Drain any commands that arrived while we were busy decoding.
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    pending.push_back(cmd);
+                }
+
+                // If a newer Open is queued, discard all older commands ahead of it.
+                if let Some(last_open) = pending
+                    .iter()
+                    .rposition(|c| matches!(c, WorkerCmd::Open { .. }))
+                {
+                    pending.drain(..last_open);
+                }
+
+                let Some(cmd) = pending.pop_front() else {
+                    continue;
+                };
+
                 match cmd {
-                    WorkerCmd::Open(path) => match CbzArchive::open(&path) {
-                        Ok(cbz) => {
-                            let total_pages = cbz.page_count();
-                            archive = Some(cbz);
-                            let _ = event_tx.send(WorkerEvent::Opened { path, total_pages });
+                    WorkerCmd::Open { generation, path } => {
+                        current_gen = generation;
+                        match CbzArchive::open(&path) {
+                            Ok(cbz) => {
+                                let total_pages = cbz.page_count();
+                                archive = Some(cbz);
+                                let _ = event_tx.send(WorkerEvent::Opened {
+                                    generation,
+                                    path,
+                                    total_pages,
+                                });
+                            }
+                            Err(message) => {
+                                archive = None;
+                                let _ = event_tx.send(WorkerEvent::OpenError {
+                                    generation,
+                                    message,
+                                });
+                            }
                         }
-                        Err(err) => {
-                            archive = None;
-                            let _ = event_tx.send(WorkerEvent::Error(err));
+                    }
+                    WorkerCmd::LoadPage { generation, index } => {
+                        if generation != current_gen {
+                            continue;
                         }
-                    },
-                    WorkerCmd::LoadPage(index) => {
                         if let Some(cbz) = archive.as_mut() {
                             match cbz.load_page(index) {
                                 Ok(image) => {
-                                    let _ = event_tx.send(WorkerEvent::PageReady { index, image });
+                                    let _ = event_tx.send(WorkerEvent::PageReady {
+                                        generation,
+                                        index,
+                                        image,
+                                    });
                                 }
-                                Err(err) => {
-                                    let _ = event_tx.send(WorkerEvent::Error(err));
+                                Err(message) => {
+                                    let _ = event_tx.send(WorkerEvent::PageError {
+                                        generation,
+                                        index,
+                                        message,
+                                    });
                                 }
                             }
                         }
                     }
                 }
+
                 // Wake the UI thread as soon as work completes.
                 ctx.request_repaint();
             }
@@ -61,12 +137,12 @@ impl PageLoader {
         Self { cmd_tx, event_rx }
     }
 
-    pub fn open(&self, path: PathBuf) {
-        let _ = self.cmd_tx.send(WorkerCmd::Open(path));
+    pub fn open(&self, generation: u64, path: PathBuf) {
+        let _ = self.cmd_tx.send(WorkerCmd::Open { generation, path });
     }
 
-    pub fn request_page(&self, index: usize) {
-        let _ = self.cmd_tx.send(WorkerCmd::LoadPage(index));
+    pub fn request_page(&self, generation: u64, index: usize) {
+        let _ = self.cmd_tx.send(WorkerCmd::LoadPage { generation, index });
     }
 
     pub fn poll_events(&self) -> Vec<WorkerEvent> {

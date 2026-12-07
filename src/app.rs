@@ -10,6 +10,7 @@ enum SpreadMode {
 
 pub struct CbzApp {
     loader: PageLoader,
+    generation: u64,
     current_file: Option<PathBuf>,
     total_pages: usize,
     current_page: usize,
@@ -22,6 +23,7 @@ pub struct CbzApp {
     status_msg: Option<String>,
     textures: HashMap<usize, egui::TextureHandle>,
     in_flight: HashSet<usize>,
+    page_errors: HashMap<usize, String>,
 }
 
 impl CbzApp {
@@ -29,6 +31,7 @@ impl CbzApp {
         let loader = PageLoader::spawn(ctx);
         let mut app = Self {
             loader,
+            generation: 0,
             current_file: None,
             total_pages: 0,
             current_page: 0,
@@ -41,6 +44,7 @@ impl CbzApp {
             status_msg: None,
             textures: HashMap::new(),
             in_flight: HashSet::new(),
+            page_errors: HashMap::new(),
         };
 
         if let Some(path) = initial_file {
@@ -50,13 +54,16 @@ impl CbzApp {
     }
 
     fn open_file(&mut self, path: PathBuf) {
+        self.generation = self.generation.wrapping_add(1);
         self.textures.clear();
         self.in_flight.clear();
+        self.page_errors.clear();
+        self.current_file = None;
         self.total_pages = 0;
         self.current_page = 0;
         self.reset_view();
         self.status_msg = Some(format!("Loading {}...", path.display()));
-        self.loader.open(path);
+        self.loader.open(self.generation, path);
     }
 
     fn pick_file(&mut self) {
@@ -75,13 +82,45 @@ impl CbzApp {
         }
     }
 
+    fn normalize_page(&self, page: usize) -> usize {
+        if self.total_pages == 0 {
+            return 0;
+        }
+        let clamped = page.min(self.total_pages - 1);
+        match self.spread_mode {
+            SpreadMode::Single => clamped,
+            SpreadMode::Double => (clamped / 2) * 2,
+        }
+    }
+
+    fn visible_pages(&self) -> Vec<usize> {
+        if self.total_pages == 0 {
+            return Vec::new();
+        }
+        let mut pages = vec![self.current_page];
+        if self.spread_mode == SpreadMode::Double && self.current_page + 1 < self.total_pages {
+            pages.push(self.current_page + 1);
+        }
+        pages
+    }
+
+    fn toggle_spread_mode(&mut self) {
+        self.spread_mode = match self.spread_mode {
+            SpreadMode::Single => SpreadMode::Double,
+            SpreadMode::Double => SpreadMode::Single,
+        };
+        self.current_page = self.normalize_page(self.current_page);
+        self.reset_view();
+        self.sync_cache();
+    }
+
     fn go_to_page(&mut self, page: usize) {
         if self.total_pages == 0 {
             return;
         }
-        let clamped = page.min(self.total_pages - 1);
-        if clamped != self.current_page {
-            self.current_page = clamped;
+        let target = self.normalize_page(page);
+        if target != self.current_page {
+            self.current_page = target;
             self.reset_view();
             self.sync_cache();
         }
@@ -113,31 +152,45 @@ impl CbzApp {
         let min_keep = self.current_page.saturating_sub(2);
         let max_keep = (self.current_page + 4).min(self.total_pages - 1);
 
-        self.textures.retain(|&idx, _| idx >= min_keep && idx <= max_keep);
+        self.textures
+            .retain(|&idx, _| idx >= min_keep && idx <= max_keep);
+        self.page_errors
+            .retain(|&idx, _| idx >= min_keep && idx <= max_keep);
 
         // Request visible page(s) first, then upcoming and previous pages.
         let mut priority = vec![self.current_page];
-        if self.current_page + 1 < self.total_pages {
-            priority.push(self.current_page + 1);
+        for offset in [1, 2, 3] {
+            if self.current_page + offset < self.total_pages {
+                priority.push(self.current_page + offset);
+            }
         }
-        if self.current_page + 2 < self.total_pages {
-            priority.push(self.current_page + 2);
-        }
-        if self.current_page > 0 {
-            priority.push(self.current_page - 1);
+        for offset in [1, 2] {
+            if let Some(prev) = self.current_page.checked_sub(offset) {
+                priority.push(prev);
+            }
         }
 
         for idx in priority {
-            if !self.textures.contains_key(&idx) && self.in_flight.insert(idx) {
-                self.loader.request_page(idx);
+            if !self.textures.contains_key(&idx)
+                && !self.page_errors.contains_key(&idx)
+                && self.in_flight.insert(idx)
+            {
+                self.loader.request_page(self.generation, idx);
             }
         }
     }
 
     fn handle_worker_events(&mut self, ctx: &egui::Context) {
         for event in self.loader.poll_events() {
+            // Drop any late events from a previously opened archive.
+            if event.generation() != self.generation {
+                continue;
+            }
+
             match event {
-                WorkerEvent::Opened { path, total_pages } => {
+                WorkerEvent::Opened {
+                    path, total_pages, ..
+                } => {
                     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
                             "{name} — CBZ Reader"
@@ -149,17 +202,22 @@ impl CbzApp {
                     self.status_msg = None;
                     self.sync_cache();
                 }
-                WorkerEvent::PageReady { index, image } => {
+                WorkerEvent::PageReady { index, image, .. } => {
                     self.in_flight.remove(&index);
+                    self.page_errors.remove(&index);
                     let tex = ctx.load_texture(
-                        format!("page_{index}"),
+                        format!("page_{}_{index}", self.generation),
                         image,
                         egui::TextureOptions::LINEAR,
                     );
                     self.textures.insert(index, tex);
                 }
-                WorkerEvent::Error(err) => {
-                    self.status_msg = Some(err);
+                WorkerEvent::OpenError { message, .. } => {
+                    self.status_msg = Some(message);
+                }
+                WorkerEvent::PageError { index, message, .. } => {
+                    self.in_flight.remove(&index);
+                    self.page_errors.insert(index, message);
                 }
             }
         }
@@ -175,6 +233,7 @@ impl CbzApp {
         {
             self.open_file(path);
         }
+
         // Keyboard shortcuts.
         let (
             arrow_right,
@@ -204,9 +263,14 @@ impl CbzApp {
                 i.key_pressed(egui::Key::M),
                 i.key_pressed(egui::Key::Escape),
                 i.modifiers.ctrl && i.key_pressed(egui::Key::O),
-                if i.modifiers.ctrl { i.smooth_scroll_delta.y } else { 0.0 },
+                if i.modifiers.ctrl {
+                    i.smooth_scroll_delta.y
+                } else {
+                    0.0
+                },
             )
         });
+
         let next = space || if self.rtl_mode { arrow_left } else { arrow_right };
         let prev = backspace || if self.rtl_mode { arrow_right } else { arrow_left };
 
@@ -232,11 +296,7 @@ impl CbzApp {
             self.toggle_fullscreen(ctx);
         }
         if toggle_spread {
-            self.spread_mode = match self.spread_mode {
-                SpreadMode::Single => SpreadMode::Double,
-                SpreadMode::Double => SpreadMode::Single,
-            };
-            self.sync_cache();
+            self.toggle_spread_mode();
         }
         if toggle_rtl {
             self.rtl_mode = !self.rtl_mode;
@@ -256,14 +316,8 @@ impl CbzApp {
     }
 
     fn draw_canvas(&mut self, ui: &mut egui::Ui) {
-        let (rect, response) =
-            ui.allocate_exact_size(ui.available_size(), egui::Sense::drag());
-
-        if response.dragged() {
-            self.pan += response.drag_delta();
-        }
-
         if self.total_pages == 0 {
+            let rect = ui.max_rect();
             let msg = self
                 .status_msg
                 .as_deref()
@@ -278,6 +332,43 @@ impl CbzApp {
             return;
         }
 
+        // If any visible page failed to decode, display the error with a Retry button.
+        let failed: Vec<usize> = self
+            .visible_pages()
+            .into_iter()
+            .filter(|idx| self.page_errors.contains_key(idx))
+            .collect();
+
+        if !failed.is_empty() {
+            let rect = ui.max_rect();
+            ui.vertical_centered(|ui| {
+                ui.add_space((rect.height() * 0.42).max(20.0));
+                for &idx in &failed {
+                    if let Some(err) = self.page_errors.get(&idx) {
+                        ui.colored_label(
+                            egui::Color32::LIGHT_RED,
+                            format!("Page {}: {err}", idx + 1),
+                        );
+                    }
+                }
+                ui.add_space(8.0);
+                if ui.button("Retry").clicked() {
+                    for &idx in &failed {
+                        self.page_errors.remove(&idx);
+                    }
+                    self.sync_cache();
+                }
+            });
+            self.draw_nav_arrows(ui, rect, true);
+            return;
+        }
+
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::drag());
+
+        if response.dragged() {
+            self.pan += response.drag_delta();
+        }
+
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         let painter = ui.painter_at(rect);
 
@@ -285,7 +376,8 @@ impl CbzApp {
             SpreadMode::Single => {
                 if let Some(tex) = self.textures.get(&self.current_page) {
                     let img_size = fit_size(tex.size_vec2(), rect.size()) * self.zoom;
-                    let img_rect = egui::Rect::from_center_size(rect.center() + self.pan, img_size);
+                    let img_rect =
+                        egui::Rect::from_center_size(rect.center() + self.pan, img_size);
                     painter.image(tex.id(), img_rect, uv, egui::Color32::WHITE);
                 } else {
                     draw_loading(&painter, rect);
@@ -340,6 +432,7 @@ impl CbzApp {
                 }
             }
         }
+
         // Draw hover-only left/right navigation arrows on top of the canvas.
         self.draw_nav_arrows(ui, rect, !response.dragged());
     }
@@ -348,7 +441,9 @@ impl CbzApp {
         if !allow_hover || self.total_pages <= 1 {
             return;
         }
-        let Some(pos) = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos())) else {
+        let Some(pos) =
+            ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+        else {
             return;
         };
         if !rect.contains(pos) {
@@ -357,7 +452,7 @@ impl CbzApp {
 
         let zone_w = 90.0_f32.min(rect.width() * 0.2);
         let can_prev = self.current_page > 0;
-        let can_next = self.current_page + 1 < self.total_pages;
+        let can_next = self.current_page + self.step_size() < self.total_pages;
         let (can_left, can_right) = if self.rtl_mode {
             (can_next, can_prev)
         } else {
@@ -409,6 +504,10 @@ impl eframe::App for CbzApp {
                         SpreadMode::Single => "Mode: 1 Page (D)",
                         SpreadMode::Double => "Mode: 2 Pages (D)",
                     };
+                    if ui.button(spread_label).clicked() {
+                        self.toggle_spread_mode();
+                    }
+
                     let rtl_label = if self.rtl_mode {
                         "Dir: RTL (M)"
                     } else {
@@ -416,13 +515,6 @@ impl eframe::App for CbzApp {
                     };
                     if ui.button(rtl_label).clicked() {
                         self.rtl_mode = !self.rtl_mode;
-                    }
-                    if ui.button(spread_label).clicked() {
-                        self.spread_mode = match self.spread_mode {
-                            SpreadMode::Single => SpreadMode::Double,
-                            SpreadMode::Double => SpreadMode::Single,
-                        };
-                        self.sync_cache();
                     }
 
                     if ui.button("Reset View (Esc)").clicked() {
@@ -457,12 +549,23 @@ impl eframe::App for CbzApp {
                         let slider = egui::Slider::new(&mut page_display, 1..=self.total_pages)
                             .show_value(false);
 
-                        ui.spacing_mut().slider_width = (ui.available_width() - 100.0).max(80.0);
+                        ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(80.0);
                         if ui.add(slider).changed() {
                             self.go_to_page(page_display - 1);
                         }
 
-                        ui.label(format!("{} / {}", self.current_page + 1, self.total_pages));
+                        let page_label = match self.spread_mode {
+                            SpreadMode::Double if self.current_page + 1 < self.total_pages => {
+                                format!(
+                                    "{}-{} / {}",
+                                    self.current_page + 1,
+                                    self.current_page + 2,
+                                    self.total_pages
+                                )
+                            }
+                            _ => format!("{} / {}", self.current_page + 1, self.total_pages),
+                        };
+                        ui.label(page_label);
                     });
                 });
             }
