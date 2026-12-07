@@ -1,0 +1,413 @@
+use crate::loader::{PageLoader, WorkerEvent};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpreadMode {
+    Single,
+    Double,
+}
+
+pub struct CbzApp {
+    loader: PageLoader,
+    current_file: Option<PathBuf>,
+    total_pages: usize,
+    current_page: usize,
+    spread_mode: SpreadMode,
+    show_hud: bool,
+    zoom: f32,
+    pan: egui::Vec2,
+    is_fullscreen: bool,
+    status_msg: Option<String>,
+    textures: HashMap<usize, egui::TextureHandle>,
+    in_flight: HashSet<usize>,
+}
+
+impl CbzApp {
+    pub fn new(ctx: egui::Context, initial_file: Option<PathBuf>) -> Self {
+        let loader = PageLoader::spawn(ctx);
+        let mut app = Self {
+            loader,
+            current_file: None,
+            total_pages: 0,
+            current_page: 0,
+            spread_mode: SpreadMode::Single,
+            show_hud: true,
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
+            is_fullscreen: false,
+            status_msg: None,
+            textures: HashMap::new(),
+            in_flight: HashSet::new(),
+        };
+
+        if let Some(path) = initial_file {
+            app.open_file(path);
+        }
+        app
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        self.textures.clear();
+        self.in_flight.clear();
+        self.total_pages = 0;
+        self.current_page = 0;
+        self.reset_view();
+        self.status_msg = Some(format!("Loading {}...", path.display()));
+        self.loader.open(path);
+    }
+
+    fn pick_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("CBZ Comic Archive", &["cbz", "zip"])
+            .pick_file()
+        {
+            self.open_file(path);
+        }
+    }
+
+    fn step_size(&self) -> usize {
+        match self.spread_mode {
+            SpreadMode::Single => 1,
+            SpreadMode::Double => 2,
+        }
+    }
+
+    fn go_to_page(&mut self, page: usize) {
+        if self.total_pages == 0 {
+            return;
+        }
+        let clamped = page.min(self.total_pages - 1);
+        if clamped != self.current_page {
+            self.current_page = clamped;
+            self.reset_view();
+            self.sync_cache();
+        }
+    }
+
+    fn next_page(&mut self) {
+        self.go_to_page(self.current_page.saturating_add(self.step_size()));
+    }
+
+    fn prev_page(&mut self) {
+        self.go_to_page(self.current_page.saturating_sub(self.step_size()));
+    }
+
+    fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan = egui::Vec2::ZERO;
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.is_fullscreen = !self.is_fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+    }
+
+    /// Keeps a small sliding window of decoded pages in VRAM and pre-fetches upcoming ones.
+    fn sync_cache(&mut self) {
+        if self.total_pages == 0 {
+            return;
+        }
+        let min_keep = self.current_page.saturating_sub(2);
+        let max_keep = (self.current_page + 4).min(self.total_pages - 1);
+
+        self.textures.retain(|&idx, _| idx >= min_keep && idx <= max_keep);
+
+        // Request visible page(s) first, then upcoming and previous pages.
+        let mut priority = vec![self.current_page];
+        if self.current_page + 1 < self.total_pages {
+            priority.push(self.current_page + 1);
+        }
+        if self.current_page + 2 < self.total_pages {
+            priority.push(self.current_page + 2);
+        }
+        if self.current_page > 0 {
+            priority.push(self.current_page - 1);
+        }
+
+        for idx in priority {
+            if !self.textures.contains_key(&idx) && self.in_flight.insert(idx) {
+                self.loader.request_page(idx);
+            }
+        }
+    }
+
+    fn handle_worker_events(&mut self, ctx: &egui::Context) {
+        for event in self.loader.poll_events() {
+            match event {
+                WorkerEvent::Opened { path, total_pages } => {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                            "{name} — CBZ Reader"
+                        )));
+                    }
+                    self.current_file = Some(path);
+                    self.total_pages = total_pages;
+                    self.current_page = 0;
+                    self.status_msg = None;
+                    self.sync_cache();
+                }
+                WorkerEvent::PageReady { index, image } => {
+                    self.in_flight.remove(&index);
+                    let tex = ctx.load_texture(
+                        format!("page_{index}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.textures.insert(index, tex);
+                }
+                WorkerEvent::Error(err) => {
+                    self.status_msg = Some(err);
+                }
+            }
+        }
+    }
+
+    fn handle_input(&mut self, ctx: &egui::Context) {
+        // Drag-and-drop a CBZ anywhere onto the window.
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(path) = dropped
+            .into_iter()
+            .map(|f| f.path().to_path_buf())
+            .find(|p| !p.as_os_str().is_empty())
+        {
+            self.open_file(path);
+        }
+        // Keyboard shortcuts.
+        let (next, prev, home, end, toggle_hud, toggle_fs, toggle_spread, esc, open, scroll_zoom) =
+            ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::Space),
+                    i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::Backspace),
+                    i.key_pressed(egui::Key::Home),
+                    i.key_pressed(egui::Key::End),
+                    i.key_pressed(egui::Key::H) || i.key_pressed(egui::Key::Tab),
+                    i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::F11),
+                    i.key_pressed(egui::Key::D),
+                    i.key_pressed(egui::Key::Escape),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::O),
+                    if i.modifiers.ctrl { i.smooth_scroll_delta.y } else { 0.0 },
+                )
+            });
+
+        if open {
+            self.pick_file();
+        }
+        if next {
+            self.next_page();
+        }
+        if prev {
+            self.prev_page();
+        }
+        if home {
+            self.go_to_page(0);
+        }
+        if end && self.total_pages > 0 {
+            self.go_to_page(self.total_pages - 1);
+        }
+        if toggle_hud {
+            self.show_hud = !self.show_hud;
+        }
+        if toggle_fs {
+            self.toggle_fullscreen(ctx);
+        }
+        if toggle_spread {
+            self.spread_mode = match self.spread_mode {
+                SpreadMode::Single => SpreadMode::Double,
+                SpreadMode::Double => SpreadMode::Single,
+            };
+            self.sync_cache();
+        }
+        // Smart Esc: exit fullscreen first; otherwise reset zoom & pan. Never quits the app.
+        if esc {
+            if self.is_fullscreen {
+                self.toggle_fullscreen(ctx);
+            } else {
+                self.reset_view();
+            }
+        }
+        if scroll_zoom.abs() > 0.0 {
+            let factor = (1.0 + scroll_zoom * 0.002).clamp(0.8, 1.25);
+            self.zoom = (self.zoom * factor).clamp(0.25, 5.0);
+        }
+    }
+
+    fn draw_canvas(&mut self, ui: &mut egui::Ui) {
+        let (rect, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::drag());
+
+        if response.dragged() {
+            self.pan += response.drag_delta();
+        }
+
+        if self.total_pages == 0 {
+            let msg = self
+                .status_msg
+                .as_deref()
+                .unwrap_or("Drop a .cbz file here or press Ctrl+O to open");
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                msg,
+                egui::FontId::proportional(18.0),
+                egui::Color32::LIGHT_GRAY,
+            );
+            return;
+        }
+
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let painter = ui.painter_at(rect);
+
+        match self.spread_mode {
+            SpreadMode::Single => {
+                if let Some(tex) = self.textures.get(&self.current_page) {
+                    let img_size = fit_size(tex.size_vec2(), rect.size()) * self.zoom;
+                    let img_rect = egui::Rect::from_center_size(rect.center() + self.pan, img_size);
+                    painter.image(tex.id(), img_rect, uv, egui::Color32::WHITE);
+                } else {
+                    draw_loading(&painter, rect);
+                }
+            }
+            SpreadMode::Double => {
+                let left = self.textures.get(&self.current_page);
+                let right = self.textures.get(&(self.current_page + 1));
+
+                match (left, right) {
+                    (Some(l_tex), Some(r_tex)) => {
+                        let gap = 6.0;
+                        let l_sz = l_tex.size_vec2();
+                        let r_sz = r_tex.size_vec2();
+
+                        // Match both pages to the same height, then scale the combined spread to fit.
+                        let norm_l_w = l_sz.x / l_sz.y;
+                        let norm_r_w = r_sz.x / r_sz.y;
+                        let combined_aspect = norm_l_w + norm_r_w;
+
+                        let avail = egui::vec2((rect.width() - gap).max(1.0), rect.height());
+                        let base_h = (avail.y).min(avail.x / combined_aspect) * self.zoom;
+                        let l_draw = egui::vec2(norm_l_w * base_h, base_h);
+                        let r_draw = egui::vec2(norm_r_w * base_h, base_h);
+                        let total_w = l_draw.x + gap + r_draw.x;
+
+                        let center = rect.center() + self.pan;
+                        let left_x = center.x - total_w * 0.5;
+                        let top_y = center.y - base_h * 0.5;
+
+                        let l_rect = egui::Rect::from_min_size(egui::pos2(left_x, top_y), l_draw);
+                        let r_rect = egui::Rect::from_min_size(
+                            egui::pos2(left_x + l_draw.x + gap, top_y),
+                            r_draw,
+                        );
+
+                        painter.image(l_tex.id(), l_rect, uv, egui::Color32::WHITE);
+                        painter.image(r_tex.id(), r_rect, uv, egui::Color32::WHITE);
+                    }
+                    (Some(l_tex), None) if self.current_page + 1 >= self.total_pages => {
+                        // Last page is a single odd page.
+                        let img_size = fit_size(l_tex.size_vec2(), rect.size()) * self.zoom;
+                        let img_rect =
+                            egui::Rect::from_center_size(rect.center() + self.pan, img_size);
+                        painter.image(l_tex.id(), img_rect, uv, egui::Color32::WHITE);
+                    }
+                    _ => draw_loading(&painter, rect),
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for CbzApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.handle_worker_events(&ctx);
+        self.handle_input(&ctx);
+
+        if self.show_hud {
+            egui::Panel::top("top_bar").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Open (Ctrl+O)").clicked() {
+                        self.pick_file();
+                    }
+
+                    ui.separator();
+
+                    let spread_label = match self.spread_mode {
+                        SpreadMode::Single => "Mode: 1 Page (D)",
+                        SpreadMode::Double => "Mode: 2 Pages (D)",
+                    };
+                    if ui.button(spread_label).clicked() {
+                        self.spread_mode = match self.spread_mode {
+                            SpreadMode::Single => SpreadMode::Double,
+                            SpreadMode::Double => SpreadMode::Single,
+                        };
+                        self.sync_cache();
+                    }
+
+                    if ui.button("Reset View (Esc)").clicked() {
+                        self.reset_view();
+                    }
+
+                    if ui.button("Fullscreen (F)").clicked() {
+                        self.toggle_fullscreen(&ctx);
+                    }
+
+                    if ui.button("Hide HUD (H)").clicked() {
+                        self.show_hud = false;
+                    }
+
+                    if let Some(name) = self
+                        .current_file
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                    {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(name);
+                        });
+                    }
+                });
+            });
+
+            if self.total_pages > 0 {
+                egui::Panel::bottom("bottom_bar").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut page_display = self.current_page + 1;
+                        let slider = egui::Slider::new(&mut page_display, 1..=self.total_pages)
+                            .show_value(false);
+
+                        ui.spacing_mut().slider_width = (ui.available_width() - 100.0).max(80.0);
+                        if ui.add(slider).changed() {
+                            self.go_to_page(page_display - 1);
+                        }
+
+                        ui.label(format!("{} / {}", self.current_page + 1, self.total_pages));
+                    });
+                });
+            }
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(egui::Color32::from_gray(20)))
+            .show(ui, |ui| {
+                self.draw_canvas(ui);
+            });
+    }
+}
+
+fn fit_size(image_size: egui::Vec2, viewport: egui::Vec2) -> egui::Vec2 {
+    if image_size.x <= 0.0 || image_size.y <= 0.0 {
+        return egui::Vec2::ZERO;
+    }
+    let scale = (viewport.x / image_size.x).min(viewport.y / image_size.y);
+    image_size * scale
+}
+
+fn draw_loading(painter: &egui::Painter, rect: egui::Rect) {
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "Loading page...",
+        egui::FontId::proportional(16.0),
+        egui::Color32::GRAY,
+    );
+}

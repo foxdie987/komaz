@@ -1,0 +1,19 @@
+[package]
+name = "komaz"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.37"
+egui = "0.37"
+# Only enable deflate for fast compiles; add "zstd" or "bzip2" if your archives use them.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+# Only enable common comic image formats to keep compile times and binary size small.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+natord = "1.0"
+rfd = "0.17"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
