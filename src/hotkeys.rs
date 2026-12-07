@@ -152,7 +152,8 @@ pub fn about_rows() -> Vec<(String, &'static str)> {
         rows.push((keys, kb.description));
     }
 
-    rows.push(("Ctrl + Scroll / Drag".to_string(), "Zoom / Pan"));
+    rows.push(("Ctrl + Scroll".to_string(), "Zoom in / out"));
+    rows.push(("Mouse Drag".to_string(), "Pan"));
     rows
 }
 

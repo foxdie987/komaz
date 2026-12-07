@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use crate::hotkeys::{self, Action};
 
-const GITHUB_URL: &str = "https://github.com/foxdie987/komaz";
+const GITHUB_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpreadMode {
@@ -272,16 +272,9 @@ impl CbzApp {
             }
         }
 
-        let scroll_zoom = ctx.input(|i| {
-            if i.modifiers.ctrl {
-                i.smooth_scroll_delta.y
-            } else {
-                0.0
-            }
-        });
-        if scroll_zoom.abs() > 0.0 {
-            let factor = (1.0 + scroll_zoom * 0.002).clamp(0.8, 1.25);
-            self.zoom = (self.zoom * factor).clamp(0.25, 5.0);
+        let zoom_delta = ctx.input(|i| i.zoom_delta());
+        if (zoom_delta - 1.0).abs() > f32::EPSILON {
+            self.zoom = (self.zoom * zoom_delta).clamp(0.25, 5.0);
         }
     }
 
@@ -469,9 +462,20 @@ impl CbzApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.heading("Komaz");
-                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                ui.weak(format!(
+                    "Version {} • {} License",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("CARGO_PKG_LICENSE")
+                ));
                 ui.add_space(4.0);
-                ui.hyperlink_to(GITHUB_URL, GITHUB_URL);
+                ui.label("A lightweight, native CBZ comic reader built with Rust and egui.");
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label("Find Komaz useful? Consider leaving a star on");
+                    ui.hyperlink_to("GitHub", GITHUB_URL);
+                    ui.label("!");
+                });
 
                 ui.separator();
                 ui.strong("Hotkeys");
