@@ -3,6 +3,10 @@ name = "komaz"
 version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
+repository = "https://github.com/foxdie987/komaz"
+readme = "README.md"
+keywords = ["cbz", "comic", "manga", "reader", "egui"]
+categories = ["gui", "multimedia::images"]
 
 [dependencies]
 eframe = "0.37"
