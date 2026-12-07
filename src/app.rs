@@ -14,6 +14,7 @@ pub struct CbzApp {
     total_pages: usize,
     current_page: usize,
     spread_mode: SpreadMode,
+    rtl_mode: bool,
     show_hud: bool,
     zoom: f32,
     pan: egui::Vec2,
@@ -32,6 +33,7 @@ impl CbzApp {
             total_pages: 0,
             current_page: 0,
             spread_mode: SpreadMode::Single,
+            rtl_mode: false,
             show_hud: true,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
@@ -174,21 +176,39 @@ impl CbzApp {
             self.open_file(path);
         }
         // Keyboard shortcuts.
-        let (next, prev, home, end, toggle_hud, toggle_fs, toggle_spread, esc, open, scroll_zoom) =
-            ctx.input(|i| {
-                (
-                    i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::Space),
-                    i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::Backspace),
-                    i.key_pressed(egui::Key::Home),
-                    i.key_pressed(egui::Key::End),
-                    i.key_pressed(egui::Key::H) || i.key_pressed(egui::Key::Tab),
-                    i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::F11),
-                    i.key_pressed(egui::Key::D),
-                    i.key_pressed(egui::Key::Escape),
-                    i.modifiers.ctrl && i.key_pressed(egui::Key::O),
-                    if i.modifiers.ctrl { i.smooth_scroll_delta.y } else { 0.0 },
-                )
-            });
+        let (
+            arrow_right,
+            arrow_left,
+            space,
+            backspace,
+            home,
+            end,
+            toggle_hud,
+            toggle_fs,
+            toggle_spread,
+            toggle_rtl,
+            esc,
+            open,
+            scroll_zoom,
+        ) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::Backspace),
+                i.key_pressed(egui::Key::Home),
+                i.key_pressed(egui::Key::End),
+                i.key_pressed(egui::Key::H) || i.key_pressed(egui::Key::Tab),
+                i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::F11),
+                i.key_pressed(egui::Key::D),
+                i.key_pressed(egui::Key::M),
+                i.key_pressed(egui::Key::Escape),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::O),
+                if i.modifiers.ctrl { i.smooth_scroll_delta.y } else { 0.0 },
+            )
+        });
+        let next = space || if self.rtl_mode { arrow_left } else { arrow_right };
+        let prev = backspace || if self.rtl_mode { arrow_right } else { arrow_left };
 
         if open {
             self.pick_file();
@@ -217,6 +237,9 @@ impl CbzApp {
                 SpreadMode::Double => SpreadMode::Single,
             };
             self.sync_cache();
+        }
+        if toggle_rtl {
+            self.rtl_mode = !self.rtl_mode;
         }
         // Smart Esc: exit fullscreen first; otherwise reset zoom & pan. Never quits the app.
         if esc {
@@ -269,16 +292,21 @@ impl CbzApp {
                 }
             }
             SpreadMode::Double => {
-                let left = self.textures.get(&self.current_page);
-                let right = self.textures.get(&(self.current_page + 1));
+                let first = self.textures.get(&self.current_page);
+                let second = self.textures.get(&(self.current_page + 1));
 
-                match (left, right) {
-                    (Some(l_tex), Some(r_tex)) => {
+                match (first, second) {
+                    (Some(first_tex), Some(second_tex)) => {
+                        let (l_tex, r_tex) = if self.rtl_mode {
+                            (second_tex, first_tex)
+                        } else {
+                            (first_tex, second_tex)
+                        };
+
                         let gap = 6.0;
                         let l_sz = l_tex.size_vec2();
                         let r_sz = r_tex.size_vec2();
 
-                        // Match both pages to the same height, then scale the combined spread to fit.
                         let norm_l_w = l_sz.x / l_sz.y;
                         let norm_r_w = r_sz.x / r_sz.y;
                         let combined_aspect = norm_l_w + norm_r_w;
@@ -302,14 +330,60 @@ impl CbzApp {
                         painter.image(l_tex.id(), l_rect, uv, egui::Color32::WHITE);
                         painter.image(r_tex.id(), r_rect, uv, egui::Color32::WHITE);
                     }
-                    (Some(l_tex), None) if self.current_page + 1 >= self.total_pages => {
-                        // Last page is a single odd page.
-                        let img_size = fit_size(l_tex.size_vec2(), rect.size()) * self.zoom;
+                    (Some(first_tex), None) if self.current_page + 1 >= self.total_pages => {
+                        let img_size = fit_size(first_tex.size_vec2(), rect.size()) * self.zoom;
                         let img_rect =
                             egui::Rect::from_center_size(rect.center() + self.pan, img_size);
-                        painter.image(l_tex.id(), img_rect, uv, egui::Color32::WHITE);
+                        painter.image(first_tex.id(), img_rect, uv, egui::Color32::WHITE);
                     }
                     _ => draw_loading(&painter, rect),
+                }
+            }
+        }
+        // Draw hover-only left/right navigation arrows on top of the canvas.
+        self.draw_nav_arrows(ui, rect, !response.dragged());
+    }
+
+    fn draw_nav_arrows(&mut self, ui: &mut egui::Ui, rect: egui::Rect, allow_hover: bool) {
+        if !allow_hover || self.total_pages <= 1 {
+            return;
+        }
+        let Some(pos) = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos())) else {
+            return;
+        };
+        if !rect.contains(pos) {
+            return;
+        }
+
+        let zone_w = 90.0_f32.min(rect.width() * 0.2);
+        let can_prev = self.current_page > 0;
+        let can_next = self.current_page + 1 < self.total_pages;
+        let (can_left, can_right) = if self.rtl_mode {
+            (can_next, can_prev)
+        } else {
+            (can_prev, can_next)
+        };
+
+        // Left edge hover zone
+        if can_left && pos.x <= rect.left() + zone_w {
+            let center = egui::pos2(rect.left() + 36.0, rect.center().y);
+            if draw_arrow_button(ui.ctx(), center, true, "nav_left_overlay") {
+                if self.rtl_mode {
+                    self.next_page();
+                } else {
+                    self.prev_page();
+                }
+            }
+        }
+
+        // Right edge hover zone
+        if can_right && pos.x >= rect.right() - zone_w {
+            let center = egui::pos2(rect.right() - 36.0, rect.center().y);
+            if draw_arrow_button(ui.ctx(), center, false, "nav_right_overlay") {
+                if self.rtl_mode {
+                    self.prev_page();
+                } else {
+                    self.next_page();
                 }
             }
         }
@@ -335,6 +409,14 @@ impl eframe::App for CbzApp {
                         SpreadMode::Single => "Mode: 1 Page (D)",
                         SpreadMode::Double => "Mode: 2 Pages (D)",
                     };
+                    let rtl_label = if self.rtl_mode {
+                        "Dir: RTL (M)"
+                    } else {
+                        "Dir: LTR (M)"
+                    };
+                    if ui.button(rtl_label).clicked() {
+                        self.rtl_mode = !self.rtl_mode;
+                    }
                     if ui.button(spread_label).clicked() {
                         self.spread_mode = match self.spread_mode {
                             SpreadMode::Single => SpreadMode::Double,
@@ -422,4 +504,44 @@ fn draw_loading(painter: &egui::Painter, rect: egui::Rect) {
         egui::FontId::proportional(16.0),
         egui::Color32::GRAY,
     );
+}
+
+fn draw_arrow_button(ctx: &egui::Context, center: egui::Pos2, point_left: bool, id: &str) -> bool {
+    let radius = 24.0;
+    let top_left = egui::pos2(center.x - radius, center.y - radius);
+
+    egui::Area::new(egui::Id::unique(id))
+        .order(egui::Order::Foreground)
+        .fixed_pos(top_left)
+        .show(ctx, |ui| {
+            let (btn_rect, resp) = ui.allocate_exact_size(
+                egui::vec2(radius * 2.0, radius * 2.0),
+                egui::Sense::click(),
+            );
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let c = btn_rect.center();
+
+            let bg = if resp.hovered() {
+                egui::Color32::from_black_alpha(200)
+            } else {
+                egui::Color32::from_black_alpha(130)
+            };
+            let fg = egui::Color32::from_gray(235);
+
+            let painter = ui.painter();
+            painter.circle_filled(c, radius, bg);
+
+            // Draw a crisp vector chevron (< or >)
+            let dir = if point_left { -1.0 } else { 1.0 };
+            let tip = egui::pos2(c.x + dir * 5.0, c.y);
+            let top = egui::pos2(c.x - dir * 4.0, c.y - 9.0);
+            let bot = egui::pos2(c.x - dir * 4.0, c.y + 9.0);
+            let stroke = egui::Stroke::new(2.5, fg);
+
+            painter.line_segment([top, tip], stroke);
+            painter.line_segment([tip, bot], stroke);
+
+            resp.clicked()
+        })
+        .inner
 }
