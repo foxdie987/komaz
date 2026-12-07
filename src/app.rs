@@ -384,6 +384,18 @@ impl eframe::App for CbzApp {
                     });
                 });
             }
+        } else if ctx.input(|i| {
+            i.pointer
+                .hover_pos()
+                .is_some_and(|pos| pos.y < 60.0)
+        }) {
+            egui::Area::new(egui::Id::unique("show_hud_overlay"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
+                .show(&ctx, |ui| {
+                    if ui.button("Show HUD (H)").clicked() {
+                        self.show_hud = true;
+                    }
+                });
         }
 
         egui::CentralPanel::default()
