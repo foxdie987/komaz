@@ -3,9 +3,16 @@ use std::io::Read;
 use std::path::Path;
 use zip::ZipArchive;
 
+const MAX_PREALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+struct PageEntry {
+    zip_index: usize,
+    name: String,
+}
+
 pub struct CbzArchive {
     archive: ZipArchive<File>,
-    page_names: Vec<String>,
+    pages: Vec<PageEntry>,
 }
 
 impl CbzArchive {
@@ -14,51 +21,57 @@ impl CbzArchive {
         let mut archive =
             ZipArchive::new(file).map_err(|e| format!("Failed to read CBZ archive: {e}"))?;
 
-        let mut page_names = Vec::new();
+        let mut pages = Vec::new();
         for i in 0..archive.len() {
             let entry = archive
                 .by_index(i)
                 .map_err(|e| format!("Failed to inspect archive entry {i}: {e}"))?;
 
-            let name = entry
-                .name()
-                .map_err(|e| format!("Invalid filename in archive entry {i}: {e}"))?
-                .into_owned();
-            if !entry.is_dir() && !name.starts_with("__MACOSX/") && is_supported_image(&name) {
-                page_names.push(name);
+            let name = entry.name().map_or_else(
+                |_| String::from_utf8_lossy(entry.name_raw()).into_owned(),
+                |n| n.into_owned(),
+            );
+
+            if !entry.is_dir()
+                && !name.starts_with("__MACOSX/")
+                && !name.starts_with("__MACOSX\\")
+                && is_supported_image(&name)
+            {
+                pages.push(PageEntry { zip_index: i, name });
             }
         }
 
-        if page_names.is_empty() {
+        if pages.is_empty() {
             return Err("No supported images found in this CBZ.".into());
         }
 
-        page_names.sort_by(|a, b| natord::compare(a, b));
-        Ok(Self { archive, page_names })
+        pages.sort_by(|a, b| natord::compare(&a.name, &b.name));
+        Ok(Self { archive, pages })
     }
 
     pub fn page_count(&self) -> usize {
-        self.page_names.len()
+        self.pages.len()
     }
 
     pub fn load_page(&mut self, index: usize) -> Result<egui::ColorImage, String> {
-        let name = self
-            .page_names
+        let page = self
+            .pages
             .get(index)
             .ok_or_else(|| format!("Page index {index} out of bounds"))?;
 
         let mut entry = self
             .archive
-            .by_name(name)
-            .map_err(|e| format!("Failed to read '{name}': {e}"))?;
+            .by_index(page.zip_index)
+            .map_err(|e| format!("Failed to read '{}': {e}", page.name))?;
 
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        let capacity = entry.size().min(MAX_PREALLOC_BYTES) as usize;
+        let mut bytes = Vec::with_capacity(capacity);
         entry
             .read_to_end(&mut bytes)
-            .map_err(|e| format!("Failed to decompress '{name}': {e}"))?;
+            .map_err(|e| format!("Failed to decompress '{}': {e}", page.name))?;
 
         let decoded = image::load_from_memory(&bytes)
-            .map_err(|e| format!("Failed to decode '{name}': {e}"))?;
+            .map_err(|e| format!("Failed to decode '{}': {e}", page.name))?;
         let rgba = decoded.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
 

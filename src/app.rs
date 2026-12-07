@@ -234,7 +234,7 @@ impl CbzApp {
         if let Some(path) = dropped
             .into_iter()
             .map(|f| f.path().to_path_buf())
-            .find(|p| !p.as_os_str().is_empty())
+            .find(|p| is_supported_archive(p))
         {
             self.open_file(path);
         }
@@ -710,4 +710,10 @@ fn draw_arrow_button(ctx: &egui::Context, center: egui::Pos2, point_left: bool, 
             resp.clicked()
         })
         .inner
+}
+
+fn is_supported_archive(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "cbz" | "zip"))
 }
