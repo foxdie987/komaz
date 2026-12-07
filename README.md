@@ -1,2 +1,67 @@
-# komaz
-Fast CBZ Reader based on Rust.
+# Komaz
+
+A fast, lightweight, native CBZ comic and manga reader built with Rust and [`egui`](https://github.com/emilk/egui).
+
+Komaz is designed for distraction-free reading with asynchronous page decoding, a sliding-window texture cache for smooth page turns, and full support for double-page spreads and right-to-left (RTL) manga layouts.
+
+## Features
+
+- **Archive & Image Support**: Opens `.cbz` and `.zip` archives containing `JPG`, `JPEG`, `PNG`, `WebP`, `GIF`, or `BMP` images. Automatically ignores `__MACOSX/` entries and sorts pages using natural ordering (`natord`).
+- **Reading Modes**:
+  - **Single & Double-Page Spreads**: Switch seamlessly between 1-page and 2-page views.
+  - **LTR & RTL Support**: Flip reading direction for Western comics (Left-to-Right) or manga (Right-to-Left), updating both page layout and navigation controls.
+- **Smooth, Non-Blocking Performance**: A dedicated background worker thread decompresses and decodes images off the UI thread while a sliding-window VRAM cache pre-fetches adjacent pages.
+- **Distraction-Free UI**: Toggleable HUD with a hover-to-reveal button at the top of the screen, fullscreen mode, and hover-only edge navigation arrows.
+- **Flexible Opening**: Open files via the native file dialog, drag-and-drop directly onto the window, pass a file path from the CLI, or associate `.cbz` files with the executable ("Open with").
+- **Zoom & Pan**: Smoothly zoom in/out and drag to pan around high-resolution pages.
+
+## Controls & Shortcuts
+
+| Action | Shortcut / Input |
+| :--- | :--- |
+| **Open File** | `Ctrl + O` or Drag & Drop onto window |
+| **Next Page** | `Space`, `Right Arrow` (LTR), or `Left Arrow` (RTL) |
+| **Previous Page** | `Backspace`, `Left Arrow` (LTR), or `Right Arrow` (RTL) |
+| **First / Last Page** | `Home` / `End` |
+| **Toggle 1-Page / 2-Page Spread** | `D` |
+| **Toggle LTR / RTL Direction** | `M` |
+| **Toggle Fullscreen** | `F` or `F11` |
+| **Toggle HUD** | `H` or `Tab` |
+| **Zoom In / Out** | `Ctrl + Mouse Wheel` |
+| **Pan** | Click and Drag |
+| **Exit Fullscreen / Reset View** | `Esc` *(exits fullscreen first; otherwise resets zoom & pan)* |
+
+## Building from Source
+
+### Prerequisites
+
+- [Rust](https://www.rust-lang.org/tools/install) (Edition 2024)
+
+### Build & Run
+
+```bash
+git clone https://github.com/foxdie987/komaz.git
+cd komaz
+
+# Build optimized release binary
+cargo build --release
+
+# Run directly
+cargo run --release
+
+# Or open a specific comic archive
+cargo run --release -- /path/to/comic.cbz
+```
+
+> **Note:** The release profile enables LTO, single codegen unit, and symbol stripping for a small, fast binary. On Windows, release builds run with `windows_subsystem = "windows"` so no console window appears.
+
+## Project Structure
+
+- `src/main.rs` — Application entry point, CLI argument handling, and `eframe` window configuration.
+- `src/app.rs` — UI state, `egui` rendering (canvas, spreads, HUD, hover arrows), input handling, and VRAM texture caching.
+- `src/loader.rs` — Background worker thread and channel-based message passing for non-blocking archive loading and image decoding.
+- `src/archive.rs` — ZIP/CBZ archive reader, natural page sorting, and image decoding.
+
+## License
+
+This project is open source. See the repository for license details.
