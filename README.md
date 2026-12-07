@@ -37,7 +37,7 @@ Download the latest Windows binary from the [GitHub Releases](https://github.com
 
 1. Download the `.zip` archive under **Assets**.
 2. Extract `komaz.exe` to any folder.
-3. Run `komaz.exe`, or drag and drop a `.cbz` file directly onto it.
+3. Run `komaz.exe`.
 
 ## Building from Source
 
@@ -60,8 +60,6 @@ cargo run --release
 # Or open a specific comic archive
 cargo run --release -- /path/to/comic.cbz
 ```
-
-> **Note:** The release profile enables LTO, single codegen unit, and symbol stripping for a small, fast binary. On Windows, release builds run with `windows_subsystem = "windows"` so no console window appears.
 
 ## Project Structure
 
