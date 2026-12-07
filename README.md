@@ -31,6 +31,14 @@ Komaz is designed for distraction-free reading with asynchronous page decoding, 
 | **Pan** | Click and Drag |
 | **Exit Fullscreen / Reset View** | `Esc` *(exits fullscreen first; otherwise resets zoom & pan)* |
 
+## Download
+
+Download the latest Windows binary from the [GitHub Releases](https://github.com/foxdie987/komaz/releases/latest) page:
+
+1. Download the `.zip` archive under **Assets**.
+2. Extract `komaz.exe` to any folder.
+3. Run `komaz.exe`, or drag and drop a `.cbz` file directly onto it.
+
 ## Building from Source
 
 ### Prerequisites
@@ -64,4 +72,8 @@ cargo run --release -- /path/to/comic.cbz
 
 ## License
 
-This project is open source. See the repository for license details.
+Licensed under the [Apache License 2.0](LICENSE).
+
+---
+[![Latest Release](https://img.shields.io/github/v/release/foxdie987/komaz)](https://github.com/foxdie987/komaz/releases/latest)
+[![License](https://img.shields.io/github/license/foxdie987/komaz)](https://github.com/foxdie987/komaz?tab=Apache-2.0-1-ov-file)
