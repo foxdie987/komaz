@@ -1,6 +1,9 @@
 use crate::loader::{PageLoader, WorkerEvent};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use crate::hotkeys::{self, Action};
+
+const GITHUB_URL: &str = "https://github.com/foxdie987/komaz";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpreadMode {
@@ -17,6 +20,7 @@ pub struct CbzApp {
     spread_mode: SpreadMode,
     rtl_mode: bool,
     show_hud: bool,
+    show_about: bool,
     zoom: f32,
     pan: egui::Vec2,
     is_fullscreen: bool,
@@ -38,6 +42,7 @@ impl CbzApp {
             spread_mode: SpreadMode::Single,
             rtl_mode: false,
             show_hud: true,
+            show_about: false,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
             is_fullscreen: false,
@@ -234,81 +239,46 @@ impl CbzApp {
             self.open_file(path);
         }
 
-        // Keyboard shortcuts.
-        let (
-            arrow_right,
-            arrow_left,
-            space,
-            backspace,
-            home,
-            end,
-            toggle_hud,
-            toggle_fs,
-            toggle_spread,
-            toggle_rtl,
-            esc,
-            open,
-            scroll_zoom,
-        ) = ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::ArrowRight),
-                i.key_pressed(egui::Key::ArrowLeft),
-                i.key_pressed(egui::Key::Space),
-                i.key_pressed(egui::Key::Backspace),
-                i.key_pressed(egui::Key::Home),
-                i.key_pressed(egui::Key::End),
-                i.key_pressed(egui::Key::H) || i.key_pressed(egui::Key::Tab),
-                i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::F11),
-                i.key_pressed(egui::Key::D),
-                i.key_pressed(egui::Key::M),
-                i.key_pressed(egui::Key::Escape),
-                i.modifiers.ctrl && i.key_pressed(egui::Key::O),
-                if i.modifiers.ctrl {
-                    i.smooth_scroll_delta.y
-                } else {
-                    0.0
-                },
-            )
-        });
+        let actions = hotkeys::poll_actions(ctx, self.rtl_mode);
 
-        let next = space || if self.rtl_mode { arrow_left } else { arrow_right };
-        let prev = backspace || if self.rtl_mode { arrow_right } else { arrow_left };
+        // If About is open, only allow closing it and pause page hotkeys.
+        if self.show_about {
+            if actions.contains(&Action::Escape) || actions.contains(&Action::ToggleAbout) {
+                self.show_about = false;
+            }
+            return;
+        }
 
-        if open {
-            self.pick_file();
-        }
-        if next {
-            self.next_page();
-        }
-        if prev {
-            self.prev_page();
-        }
-        if home {
-            self.go_to_page(0);
-        }
-        if end && self.total_pages > 0 {
-            self.go_to_page(self.total_pages - 1);
-        }
-        if toggle_hud {
-            self.show_hud = !self.show_hud;
-        }
-        if toggle_fs {
-            self.toggle_fullscreen(ctx);
-        }
-        if toggle_spread {
-            self.toggle_spread_mode();
-        }
-        if toggle_rtl {
-            self.rtl_mode = !self.rtl_mode;
-        }
-        // Smart Esc: exit fullscreen first; otherwise reset zoom & pan. Never quits the app.
-        if esc {
-            if self.is_fullscreen {
-                self.toggle_fullscreen(ctx);
-            } else {
-                self.reset_view();
+        for action in actions {
+            match action {
+                Action::Open => self.pick_file(),
+                Action::NextPage => self.next_page(),
+                Action::PrevPage => self.prev_page(),
+                Action::FirstPage => self.go_to_page(0),
+                Action::LastPage if self.total_pages > 0 => self.go_to_page(self.total_pages - 1),
+                Action::LastPage => {}
+                Action::ToggleSpread => self.toggle_spread_mode(),
+                Action::ToggleRtl => self.rtl_mode = !self.rtl_mode,
+                Action::ToggleHud => self.show_hud = !self.show_hud,
+                Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
+                Action::ToggleAbout => self.show_about = true,
+                Action::Escape => {
+                    if self.is_fullscreen {
+                        self.toggle_fullscreen(ctx);
+                    } else {
+                        self.reset_view();
+                    }
+                }
             }
         }
+
+        let scroll_zoom = ctx.input(|i| {
+            if i.modifiers.ctrl {
+                i.smooth_scroll_delta.y
+            } else {
+                0.0
+            }
+        });
         if scroll_zoom.abs() > 0.0 {
             let factor = (1.0 + scroll_zoom * 0.002).clamp(0.8, 1.25);
             self.zoom = (self.zoom * factor).clamp(0.25, 5.0);
@@ -483,6 +453,58 @@ impl CbzApp {
             }
         }
     }
+
+    fn draw_about_window(&mut self, ctx: &egui::Context) {
+        if !self.show_about {
+            return;
+        }
+
+        let mut open = self.show_about;
+        let mut close_clicked = false;
+
+        egui::Window::new("About Komaz")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.heading("Komaz");
+                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                ui.add_space(4.0);
+                ui.hyperlink_to(GITHUB_URL, GITHUB_URL);
+
+                ui.separator();
+                ui.strong("Hotkeys");
+                ui.add_space(4.0);
+
+                egui::Grid::new("about_hotkeys")
+                    .num_columns(2)
+                    .striped(true)
+                    .spacing([20.0, 6.0])
+                    .show(ui, |ui| {
+                        for (key, desc) in hotkeys::about_rows() {
+                            ui.monospace(key);
+                            ui.label(desc);
+                            ui.end_row();
+                        }
+                    });
+
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(format!(
+                            "Close ({})",
+                            hotkeys::primary_label(Action::Escape)
+                        ))
+                        .clicked()
+                    {
+                        close_clicked = true;
+                    }
+                });
+            });
+
+        self.show_about = open && !close_clicked;
+    }
 }
 
 impl eframe::App for CbzApp {
@@ -494,39 +516,72 @@ impl eframe::App for CbzApp {
         if self.show_hud {
             egui::Panel::top("top_bar").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("Open (Ctrl+O)").clicked() {
+                    if ui
+                        .button(format!("Open ({})", hotkeys::primary_label(Action::Open)))
+                        .clicked()
+                    {
                         self.pick_file();
                     }
 
                     ui.separator();
 
+                    let spread_key = hotkeys::primary_label(Action::ToggleSpread);    
                     let spread_label = match self.spread_mode {
-                        SpreadMode::Single => "Mode: 1 Page (D)",
-                        SpreadMode::Double => "Mode: 2 Pages (D)",
+                        SpreadMode::Single => format!("Mode: 1 Page ({spread_key})"),
+                        SpreadMode::Double => format!("Mode: 2 Pages ({spread_key})"),
                     };
                     if ui.button(spread_label).clicked() {
                         self.toggle_spread_mode();
                     }
 
+                    let rtl_key = hotkeys::primary_label(Action::ToggleRtl);
                     let rtl_label = if self.rtl_mode {
-                        "Dir: RTL (M)"
+                        format!("Dir: RTL ({rtl_key})")
                     } else {
-                        "Dir: LTR (M)"
+                        format!("Dir: LTR ({rtl_key})")
                     };
                     if ui.button(rtl_label).clicked() {
                         self.rtl_mode = !self.rtl_mode;
                     }
 
-                    if ui.button("Reset View (Esc)").clicked() {
+                    if ui
+                        .button(format!(
+                            "Reset View ({})",
+                            hotkeys::primary_label(Action::Escape)
+                        ))
+                        .clicked()
+                    {
                         self.reset_view();
                     }
 
-                    if ui.button("Fullscreen (F)").clicked() {
+                    if ui
+                        .button(format!(
+                            "Fullscreen ({})",
+                            hotkeys::primary_label(Action::ToggleFullscreen)
+                        ))
+                        .clicked()
+                    {
                         self.toggle_fullscreen(&ctx);
                     }
 
-                    if ui.button("Hide HUD (H)").clicked() {
+                    if ui
+                        .button(format!(
+                            "Hide HUD ({})",
+                            hotkeys::primary_label(Action::ToggleHud)
+                        ))
+                        .clicked()
+                    {
                         self.show_hud = false;
+                    }
+
+                    if ui
+                        .button(format!(
+                            "About ({})",
+                            hotkeys::primary_label(Action::ToggleAbout)
+                        ))
+                        .clicked()
+                    {
+                        self.show_about = !self.show_about;
                     }
 
                     if let Some(name) = self
@@ -577,7 +632,13 @@ impl eframe::App for CbzApp {
             egui::Area::new(egui::Id::unique("show_hud_overlay"))
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
                 .show(&ctx, |ui| {
-                    if ui.button("Show HUD (H)").clicked() {
+                    if ui
+                        .button(format!(
+                            "Show HUD ({})",
+                            hotkeys::primary_label(Action::ToggleHud)
+                        ))
+                        .clicked()
+                    {
                         self.show_hud = true;
                     }
                 });
@@ -588,6 +649,8 @@ impl eframe::App for CbzApp {
             .show(ui, |ui| {
                 self.draw_canvas(ui);
             });
+
+        self.draw_about_window(&ctx);
     }
 }
 

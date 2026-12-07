@@ -1,0 +1,171 @@
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Open,
+    NextPage,
+    PrevPage,
+    FirstPage,
+    LastPage,
+    ToggleSpread,
+    ToggleRtl,
+    ToggleHud,
+    ToggleFullscreen,
+    ToggleAbout,
+    Escape,
+}
+
+pub struct Keybind {
+    pub action: Action,
+    pub keys: &'static [egui::Key],
+    pub ctrl: bool,
+    pub description: &'static str,
+}
+
+pub const KEYBINDS: &[Keybind] = &[
+    Keybind {
+        action: Action::NextPage,
+        keys: &[egui::Key::Space],
+        ctrl: false,
+        description: "Next page",
+    },
+    Keybind {
+        action: Action::PrevPage,
+        keys: &[egui::Key::Backspace],
+        ctrl: false,
+        description: "Previous page",
+    },
+    Keybind {
+        action: Action::FirstPage,
+        keys: &[egui::Key::Home],
+        ctrl: false,
+        description: "First page",
+    },
+    Keybind {
+        action: Action::LastPage,
+        keys: &[egui::Key::End],
+        ctrl: false,
+        description: "Last page",
+    },
+    Keybind {
+        action: Action::ToggleSpread,
+        keys: &[egui::Key::D],
+        ctrl: false,
+        description: "Toggle 1-Page / 2-Page spread",
+    },
+    Keybind {
+        action: Action::ToggleRtl,
+        keys: &[egui::Key::M],
+        ctrl: false,
+        description: "Toggle Manga Right-to-Left (RTL)",
+    },
+    Keybind {
+        action: Action::ToggleHud,
+        keys: &[egui::Key::H, egui::Key::Tab],
+        ctrl: false,
+        description: "Show / Hide HUD",
+    },
+    Keybind {
+        action: Action::ToggleFullscreen,
+        keys: &[egui::Key::F, egui::Key::F11],
+        ctrl: false,
+        description: "Toggle Fullscreen",
+    },
+    Keybind {
+        action: Action::Escape,
+        keys: &[egui::Key::Escape],
+        ctrl: false,
+        description: "Close dialog / Exit fullscreen / Reset view",
+    },
+    Keybind {
+        action: Action::Open,
+        keys: &[egui::Key::O],
+        ctrl: true,
+        description: "Open CBZ file",
+    },
+    Keybind {
+        action: Action::ToggleAbout,
+        keys: &[egui::Key::F1],
+        ctrl: false,
+        description: "Toggle About",
+    },
+];
+
+/// Polls all triggered actions for the current frame, including RTL-aware arrow keys.
+pub fn poll_actions(ctx: &egui::Context, rtl_mode: bool) -> Vec<Action> {
+    ctx.input(|i| {
+        let mut actions = Vec::new();
+
+        // Arrow keys flip direction in Manga RTL mode.
+        if !i.modifiers.ctrl {
+            if i.key_pressed(egui::Key::ArrowRight) {
+                actions.push(if rtl_mode {
+                    Action::PrevPage
+                } else {
+                    Action::NextPage
+                });
+            }
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                actions.push(if rtl_mode {
+                    Action::NextPage
+                } else {
+                    Action::PrevPage
+                });
+            }
+        }
+
+        for kb in KEYBINDS {
+            if i.modifiers.ctrl == kb.ctrl && kb.keys.iter().any(|&k| i.key_pressed(k)) {
+                if !actions.contains(&kb.action) {
+                    actions.push(kb.action);
+                }
+            }
+        }
+
+        actions
+    })
+}
+
+/// Returns the primary key label for a given action (e.g., "Ctrl+O", "F", "Esc") for toolbar buttons.
+pub fn primary_label(action: Action) -> String {
+    let Some(kb) = KEYBINDS.iter().find(|kb| kb.action == action) else {
+        return String::new();
+    };
+    let Some(&first) = kb.keys.first() else {
+        return String::new();
+    };
+    format_key(first, kb.ctrl)
+}
+
+/// Builds the complete hotkey reference list for the About dialog.
+pub fn about_rows() -> Vec<(String, &'static str)> {
+    let mut rows = vec![(
+        "Left / Right".to_string(),
+        "Previous / Next page (flips in RTL)",
+    )];
+
+    for kb in KEYBINDS {
+        let keys = kb
+            .keys
+            .iter()
+            .map(|&k| format_key(k, kb.ctrl))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        rows.push((keys, kb.description));
+    }
+
+    rows.push(("Ctrl + Scroll / Drag".to_string(), "Zoom / Pan"));
+    rows
+}
+
+fn format_key(key: egui::Key, ctrl: bool) -> String {
+    let name = match key {
+        egui::Key::Escape => "Esc",
+        egui::Key::ArrowLeft => "Left",
+        egui::Key::ArrowRight => "Right",
+        _ => key.name(),
+    };
+    if ctrl {
+        format!("Ctrl+{name}")
+    } else {
+        name.to_string()
+    }
+}

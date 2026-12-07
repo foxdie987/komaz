@@ -2,6 +2,7 @@
 
 mod app;
 mod archive;
+mod hotkeys;
 mod loader;
 
 use std::path::PathBuf;
