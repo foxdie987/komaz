@@ -2,11 +2,12 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use sevenz_rust2::{ArchiveReader as SevenZReader, Password};
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
 const MAX_PREALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_7Z_RAM_CACHE: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct ComicInfo {
@@ -41,8 +42,11 @@ enum ArchiveBackend {
         archive: ZipArchive<File>,
         zip_indices: Vec<usize>,
     },
-    SevenZ {
-        reader: SevenZReader<File>,
+    SevenZCached {
+        pages: Vec<Vec<u8>>,
+    },
+    SevenZStream {
+        reader: SevenZReader<BufReader<File>>,
         names: Vec<String>,
     },
     Rar {
@@ -117,10 +121,68 @@ impl ComicArchive {
     }
 
     fn open_7z(path: &Path) -> Result<Self, String> {
-        let mut reader = SevenZReader::open(path, Password::empty())
+        let file = File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
+        let mut reader = SevenZReader::new(BufReader::new(file), Password::empty())
             .map_err(|e| format!("Failed to read 7Z/CB7 archive: {e}"))?;
 
-        let mut names = Vec::new();
+        let mut total_image_bytes: u64 = 0;
+        let mut image_count: usize = 0;
+
+        for entry in &reader.archive().files {
+            if entry.is_directory() || !entry.has_stream() {
+                continue;
+            }
+            let name = entry.name();
+            if !is_ignored_path(name) && is_supported_image(name) {
+                image_count += 1;
+                total_image_bytes = total_image_bytes.saturating_add(entry.size());
+            }
+        }
+
+        if image_count == 0 {
+            return Err("No supported images found in this archive.".into());
+        }
+
+        // Fast path: decompress solid/normal 7z in one sequential pass into compressed image bytes.
+        if total_image_bytes <= MAX_7Z_RAM_CACHE {
+            let mut raw_pages: Vec<(String, Vec<u8>)> = Vec::with_capacity(image_count);
+            let mut comic_info: Option<ComicInfo> = None;
+
+            reader
+                .for_each_entries(|entry, data| {
+                    if entry.is_directory() || !entry.has_stream() {
+                        return Ok(true);
+                    }
+                    let name = entry.name();
+                    if is_ignored_path(name) {
+                        return Ok(true);
+                    }
+
+                    if comic_info.is_none() && is_comic_info(name) {
+                        let mut buf = Vec::new();
+                        data.read_to_end(&mut buf)?;
+                        comic_info = parse_comic_info(&buf);
+                    } else if is_supported_image(name) {
+                        let cap = entry.size().min(MAX_PREALLOC_BYTES) as usize;
+                        let mut buf = Vec::with_capacity(cap);
+                        data.read_to_end(&mut buf)?;
+                        raw_pages.push((name.to_string(), buf));
+                    }
+                    Ok(true)
+                })
+                .map_err(|e| format!("Failed to decompress 7Z/CB7 archive: {e}"))?;
+
+            raw_pages.sort_by(|a, b| natord::compare(&a.0, &b.0));
+            let pages = raw_pages.into_iter().map(|(_, bytes)| bytes).collect();
+
+            return Ok(Self {
+                backend: ArchiveBackend::SevenZCached { pages },
+                comic_info,
+            });
+        }
+
+        // Fallback for very large archives (> 256 MB): stream entries on demand.
+        let mut names = Vec::with_capacity(image_count);
         let mut comic_info_name: Option<String> = None;
 
         for entry in &reader.archive().files {
@@ -138,10 +200,6 @@ impl ComicArchive {
             }
         }
 
-        if names.is_empty() {
-            return Err("No supported images found in this archive.".into());
-        }
-
         names.sort_by(|a, b| natord::compare(a, b));
 
         let comic_info = comic_info_name.and_then(|name| {
@@ -150,7 +208,7 @@ impl ComicArchive {
         });
 
         Ok(Self {
-            backend: ArchiveBackend::SevenZ { reader, names },
+            backend: ArchiveBackend::SevenZStream { reader, names },
             comic_info,
         })
     }
@@ -205,7 +263,8 @@ impl ComicArchive {
     pub fn page_count(&self) -> usize {
         match &self.backend {
             ArchiveBackend::Zip { zip_indices, .. } => zip_indices.len(),
-            ArchiveBackend::SevenZ { names, .. } => names.len(),
+            ArchiveBackend::SevenZCached { pages } => pages.len(),
+            ArchiveBackend::SevenZStream { names, .. } => names.len(),
             ArchiveBackend::Rar { names, .. } => names.len(),
         }
     }
@@ -215,6 +274,15 @@ impl ComicArchive {
     }
 
     pub fn load_page(&mut self, index: usize) -> Result<image::RgbaImage, String> {
+        if let ArchiveBackend::SevenZCached { pages } = &self.backend {
+            let bytes = pages
+                .get(index)
+                .ok_or_else(|| format!("Page index {index} out of bounds"))?;
+            let decoded = image::load_from_memory(bytes)
+                .map_err(|e| format!("Failed to decode page {}: {e}", index + 1))?;
+            return Ok(decoded.to_rgba8());
+        }
+
         let bytes = match &mut self.backend {
             ArchiveBackend::Zip {
                 archive,
@@ -233,7 +301,7 @@ impl ComicArchive {
                     .map_err(|e| format!("Failed to decompress page {}: {e}", index + 1))?;
                 buf
             }
-            ArchiveBackend::SevenZ { reader, names } => {
+            ArchiveBackend::SevenZStream { reader, names } => {
                 let name = names
                     .get(index)
                     .ok_or_else(|| format!("Page index {index} out of bounds"))?;
@@ -247,6 +315,7 @@ impl ComicArchive {
                     .ok_or_else(|| format!("Page index {index} out of bounds"))?;
                 read_rar_entry(path, target)?
             }
+            ArchiveBackend::SevenZCached { .. } => unreachable!(),
         };
 
         let decoded = image::load_from_memory(&bytes)
