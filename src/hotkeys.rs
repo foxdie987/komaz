@@ -9,6 +9,7 @@ pub enum Action {
     ToggleRtl,
     ToggleHud,
     ToggleFullscreen,
+    ToggleSettings,
     ToggleAbout,
     Escape,
 }
@@ -82,6 +83,12 @@ pub const KEYBINDS: &[Keybind] = &[
         description: "Open CBZ file",
     },
     Keybind {
+        action: Action::ToggleSettings,
+        keys: &[egui::Key::Comma],
+        ctrl: true,
+        description: "Toggle Settings",
+    },
+    Keybind {
         action: Action::ToggleAbout,
         keys: &[egui::Key::F1],
         ctrl: false,
@@ -136,7 +143,7 @@ pub fn primary_label(action: Action) -> String {
 }
 
 /// Builds the complete hotkey reference list for the About dialog.
-pub fn about_rows() -> Vec<(String, &'static str)> {
+pub fn about_rows(ctrl_pan: bool) -> Vec<(String, &'static str)> {
     let mut rows = vec![(
         "Left / Right".to_string(),
         "Previous / Next page (flips in RTL)",
@@ -153,7 +160,12 @@ pub fn about_rows() -> Vec<(String, &'static str)> {
     }
 
     rows.push(("Ctrl + Scroll".to_string(), "Zoom in / out"));
-    rows.push(("Mouse Drag".to_string(), "Pan"));
+    let pan_key = if ctrl_pan {
+        "Ctrl + Mouse Drag"
+    } else {
+        "Mouse Drag"
+    };
+    rows.push((pan_key.to_string(), "Pan"));
     rows
 }
 
@@ -162,6 +174,7 @@ fn format_key(key: egui::Key, ctrl: bool) -> String {
         egui::Key::Escape => "Esc",
         egui::Key::ArrowLeft => "Left",
         egui::Key::ArrowRight => "Right",
+        egui::Key::Comma => ",",
         _ => key.name(),
     };
     if ctrl {

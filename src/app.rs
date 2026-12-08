@@ -6,6 +6,27 @@ use crate::hotkeys::{self, Action};
 const GITHUB_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum PanMode {
+    CtrlDrag,
+    Drag,
+}
+
+struct AppSettings {
+    zoom_sensitivity: f32,
+    pan_mode: PanMode,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            zoom_sensitivity: 1.0,
+            pan_mode: PanMode::CtrlDrag,
+        }
+    }
+}
+
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SpreadMode {
     Single,
     Double,
@@ -21,6 +42,8 @@ pub struct CbzApp {
     rtl_mode: bool,
     show_hud: bool,
     show_about: bool,
+    settings: AppSettings,
+    show_settings: bool,
     zoom: f32,
     pan: egui::Vec2,
     is_fullscreen: bool,
@@ -42,6 +65,8 @@ impl CbzApp {
             spread_mode: SpreadMode::Single,
             rtl_mode: false,
             show_hud: true,
+            settings: AppSettings::default(),
+            show_settings: false,
             show_about: false,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
@@ -241,9 +266,18 @@ impl CbzApp {
 
         let actions = hotkeys::poll_actions(ctx, self.rtl_mode);
 
-        // If About is open, only allow closing it and pause page hotkeys.
-        if self.show_about {
-            if actions.contains(&Action::Escape) || actions.contains(&Action::ToggleAbout) {
+        // If Settings or About is open, let Esc close them and pause page hotkeys.
+        if self.show_about || self.show_settings {
+            if actions.contains(&Action::Escape) {
+                self.show_about = false;
+                self.show_settings = false;
+            }
+            if actions.contains(&Action::ToggleAbout) {
+                self.show_about = !self.show_about;
+                self.show_settings = false;
+            }
+            if actions.contains(&Action::ToggleSettings) {
+                self.show_settings = !self.show_settings;
                 self.show_about = false;
             }
             return;
@@ -261,6 +295,10 @@ impl CbzApp {
                 Action::ToggleRtl => self.rtl_mode = !self.rtl_mode,
                 Action::ToggleHud => self.show_hud = !self.show_hud,
                 Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
+                Action::ToggleSettings => {
+                    self.show_settings = true;
+                    self.show_about = false;
+                }
                 Action::ToggleAbout => self.show_about = true,
                 Action::Escape => {
                     if self.is_fullscreen {
@@ -274,7 +312,8 @@ impl CbzApp {
 
         let zoom_delta = ctx.input(|i| i.zoom_delta());
         if (zoom_delta - 1.0).abs() > f32::EPSILON {
-            self.zoom = (self.zoom * zoom_delta).clamp(0.25, 5.0);
+            let scaled = zoom_delta.powf(self.settings.zoom_sensitivity);
+            self.zoom = (self.zoom * scaled).clamp(0.25, 5.0);
         }
     }
 
@@ -327,11 +366,6 @@ impl CbzApp {
         }
 
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::drag());
-
-        if response.dragged() {
-            self.pan += response.drag_delta();
-        }
-
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         let painter = ui.painter_at(rect);
 
@@ -396,8 +430,21 @@ impl CbzApp {
             }
         }
 
+        let ctrl_held = ui.input(|i| i.modifiers.ctrl);
+        let can_pan = match self.settings.pan_mode {
+            PanMode::CtrlDrag => ctrl_held,
+            PanMode::Drag => true,
+        };
+        if response.dragged() && can_pan {
+            self.pan += response.drag_delta();
+        }
+
         // Draw hover-only left/right navigation arrows on top of the canvas.
-        self.draw_nav_arrows(ui, rect, !response.dragged());
+        self.draw_nav_arrows(
+            ui,
+            rect,
+            !response.dragged() && !self.show_about && !self.show_settings,
+        );
     }
 
     fn draw_nav_arrows(&mut self, ui: &mut egui::Ui, rect: egui::Rect, allow_hover: bool) {
@@ -447,6 +494,71 @@ impl CbzApp {
         }
     }
 
+    fn draw_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+
+        let mut open = self.show_settings;
+        let mut close_clicked = false;
+
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Grid::new("settings_grid")
+                    .num_columns(2)
+                    .spacing([20.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label("Zoom sensitivity:");
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.zoom_sensitivity, 0.25..=3.0)
+                                .step_by(0.05)
+                                .suffix("x"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Pan control:");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut self.settings.pan_mode,
+                                PanMode::CtrlDrag,
+                                "Ctrl + Mouse Drag",
+                            );
+                            ui.radio_value(
+                                &mut self.settings.pan_mode,
+                                PanMode::Drag,
+                                "Mouse Drag",
+                            );
+                        });
+                        ui.end_row();
+                    });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Reset Defaults").clicked() {
+                        self.settings = AppSettings::default();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(format!(
+                                "Close ({})",
+                                hotkeys::primary_label(Action::Escape)
+                            ))
+                            .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        self.show_settings = open && !close_clicked;
+    }
+
     fn draw_about_window(&mut self, ctx: &egui::Context) {
         if !self.show_about {
             return;
@@ -454,6 +566,7 @@ impl CbzApp {
 
         let mut open = self.show_about;
         let mut close_clicked = false;
+        
 
         egui::Window::new("About Komaz")
             .open(&mut open)
@@ -462,11 +575,9 @@ impl CbzApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.heading("Komaz");
-                ui.weak(format!(
-                    "Version {} • {} License",
-                    env!("CARGO_PKG_VERSION"),
-                    env!("CARGO_PKG_LICENSE")
-                ));
+                ui.horizontal(|ui| {
+                    ui.strong(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                });
                 ui.add_space(4.0);
                 ui.label("A lightweight, native CBZ comic reader built with Rust and egui.");
                 ui.add_space(6.0);
@@ -486,7 +597,8 @@ impl CbzApp {
                     .striped(true)
                     .spacing([20.0, 6.0])
                     .show(ui, |ui| {
-                        for (key, desc) in hotkeys::about_rows() {
+                        let ctrl_pan = self.settings.pan_mode == PanMode::CtrlDrag;
+                        for (key, desc) in hotkeys::about_rows(ctrl_pan) {
                             ui.monospace(key);
                             ui.label(desc);
                             ui.end_row();
@@ -580,6 +692,19 @@ impl eframe::App for CbzApp {
 
                     if ui
                         .button(format!(
+                            "Settings ({})",
+                            hotkeys::primary_label(Action::ToggleSettings)
+                        ))
+                        .clicked()
+                    {
+                        self.show_settings = !self.show_settings;
+                        if self.show_settings {
+                            self.show_about = false;
+                        }
+                    }
+
+                    if ui
+                        .button(format!(
                             "About ({})",
                             hotkeys::primary_label(Action::ToggleAbout)
                         ))
@@ -654,6 +779,7 @@ impl eframe::App for CbzApp {
                 self.draw_canvas(ui);
             });
 
+        self.draw_settings_window(&ctx);    
         self.draw_about_window(&ctx);
     }
 }
