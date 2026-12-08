@@ -17,6 +17,9 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 natord = "1.0"
 rfd = "0.17"
+sevenz-rust2 = "0.25"
+unrar = "0.5"
+quick-xml = "0.37"
 
 [profile.release]
 lto = true

@@ -107,9 +107,9 @@ impl CbzApp {
     }
 
     fn pick_file(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("CBZ Comic Archive", &["cbz", "zip"])
-            .pick_file()
+    if let Some(path) = rfd::FileDialog::new()
+        .add_filter("Comic Archives", &["cbz", "zip", "cb7", "7z", "cbr", "rar"])
+        .pick_file()
         {
             self.open_file(path);
         }
@@ -229,11 +229,22 @@ impl CbzApp {
 
             match event {
                 WorkerEvent::Opened {
-                    path, total_pages, ..
+                    path,
+                    total_pages,
+                    comic_info,
+                    ..
                 } => {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    let header = comic_info
+                        .as_ref()
+                        .and_then(|info| info.header_label())
+                        .or_else(|| {
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_string)
+                        });
+                    if let Some(title) = header {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                            "{name} — CBZ Reader"
+                            "{title} — Komaz"
                         )));
                     }
                     self.current_file = Some(path);
@@ -334,7 +345,7 @@ impl CbzApp {
             let msg = self
                 .status_msg
                 .as_deref()
-                .unwrap_or("Drop a .cbz file here or press Ctrl+O to open");
+                .unwrap_or("Drop a comic archive (.cbz, .cbr, .cb7) here or press Ctrl+O to open");
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -598,7 +609,7 @@ impl CbzApp {
                     ui.strong(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 });
                 ui.add_space(4.0);
-                ui.label("A lightweight, native CBZ comic reader built with Rust and egui.");
+                ui.label("A lightweight, native comic reader (CBZ / CBR / CB7) built with Rust and egui.");
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -907,5 +918,10 @@ fn draw_arrow_button(ctx: &egui::Context, center: egui::Pos2, point_left: bool, 
 fn is_supported_archive(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "cbz" | "zip"))
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "cbz" | "zip" | "cb7" | "7z" | "cbr" | "rar"
+            )
+        })
 }

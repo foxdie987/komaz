@@ -80,7 +80,7 @@ pub const KEYBINDS: &[Keybind] = &[
         action: Action::Open,
         keys: &[egui::Key::O],
         ctrl: true,
-        description: "Open CBZ file",
+        description: "Open comic archive",
     },
     Keybind {
         action: Action::ToggleSettings,

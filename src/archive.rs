@@ -1,27 +1,78 @@
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use sevenz_rust2::{ArchiveReader as SevenZReader, Password};
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
 const MAX_PREALLOC_BYTES: u64 = 64 * 1024 * 1024;
 
-struct PageEntry {
-    zip_index: usize,
-    name: String,
+#[derive(Debug, Clone, Default)]
+pub struct ComicInfo {
+    pub series: Option<String>,
+    pub number: Option<String>,
+    pub title: Option<String>,
 }
 
-pub struct CbzArchive {
-    archive: ZipArchive<File>,
-    pages: Vec<PageEntry>,
+impl ComicInfo {
+    /// Formats a concise header label: "Series #Number", "Series — Title", "Series", or "Title".
+    pub fn header_label(&self) -> Option<String> {
+        match (&self.series, &self.number, &self.title) {
+            (Some(series), Some(num), _) => Some(format!("{series} #{num}")),
+            (Some(series), None, Some(title)) if title != series => {
+                Some(format!("{series} — {title}"))
+            }
+            (Some(series), None, _) => Some(series.clone()),
+            (None, _, Some(title)) => Some(title.clone()),
+            _ => None,
+        }
+    }
 }
 
-impl CbzArchive {
+enum ArchiveFormat {
+    Zip,
+    SevenZ,
+    Rar,
+}
+
+enum ArchiveBackend {
+    Zip {
+        archive: ZipArchive<File>,
+        zip_indices: Vec<usize>,
+    },
+    SevenZ {
+        reader: SevenZReader<File>,
+        names: Vec<String>,
+    },
+    Rar {
+        path: PathBuf,
+        names: Vec<String>,
+    },
+}
+
+pub struct ComicArchive {
+    backend: ArchiveBackend,
+    comic_info: Option<ComicInfo>,
+}
+
+impl ComicArchive {
     pub fn open(path: &Path) -> Result<Self, String> {
+        match detect_format(path)? {
+            ArchiveFormat::Zip => Self::open_zip(path),
+            ArchiveFormat::SevenZ => Self::open_7z(path),
+            ArchiveFormat::Rar => Self::open_rar(path),
+        }
+    }
+
+    fn open_zip(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
         let mut archive =
-            ZipArchive::new(file).map_err(|e| format!("Failed to read CBZ archive: {e}"))?;
+            ZipArchive::new(file).map_err(|e| format!("Failed to read ZIP/CBZ archive: {e}"))?;
 
-        let mut pages = Vec::new();
+        let mut entries: Vec<(usize, String)> = Vec::new();
+        let mut comic_info_idx: Option<usize> = None;
+
         for i in 0..archive.len() {
             let entry = archive
                 .by_index(i)
@@ -32,49 +83,285 @@ impl CbzArchive {
                 |n| n.into_owned(),
             );
 
-            if !entry.is_dir()
-                && !name.starts_with("__MACOSX/")
-                && !name.starts_with("__MACOSX\\")
-                && is_supported_image(&name)
-            {
-                pages.push(PageEntry { zip_index: i, name });
+            if entry.is_dir() || is_ignored_path(&name) {
+                continue;
+            }
+            if comic_info_idx.is_none() && is_comic_info(&name) {
+                comic_info_idx = Some(i);
+            } else if is_supported_image(&name) {
+                entries.push((i, name));
             }
         }
 
-        if pages.is_empty() {
-            return Err("No supported images found in this CBZ.".into());
+        if entries.is_empty() {
+            return Err("No supported images found in this archive.".into());
         }
 
-        pages.sort_by(|a, b| natord::compare(&a.name, &b.name));
-        Ok(Self { archive, pages })
+        entries.sort_by(|a, b| natord::compare(&a.1, &b.1));
+        let zip_indices = entries.into_iter().map(|(idx, _)| idx).collect();
+
+        let comic_info = comic_info_idx.and_then(|idx| {
+            let mut entry = archive.by_index(idx).ok()?;
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).ok()?;
+            parse_comic_info(&bytes)
+        });
+
+        Ok(Self {
+            backend: ArchiveBackend::Zip {
+                archive,
+                zip_indices,
+            },
+            comic_info,
+        })
+    }
+
+    fn open_7z(path: &Path) -> Result<Self, String> {
+        let mut reader = SevenZReader::open(path, Password::empty())
+            .map_err(|e| format!("Failed to read 7Z/CB7 archive: {e}"))?;
+
+        let mut names = Vec::new();
+        let mut comic_info_name: Option<String> = None;
+
+        for entry in &reader.archive().files {
+            if entry.is_directory() || !entry.has_stream() {
+                continue;
+            }
+            let name = entry.name();
+            if is_ignored_path(name) {
+                continue;
+            }
+            if comic_info_name.is_none() && is_comic_info(name) {
+                comic_info_name = Some(name.to_string());
+            } else if is_supported_image(name) {
+                names.push(name.to_string());
+            }
+        }
+
+        if names.is_empty() {
+            return Err("No supported images found in this archive.".into());
+        }
+
+        names.sort_by(|a, b| natord::compare(a, b));
+
+        let comic_info = comic_info_name.and_then(|name| {
+            let bytes = reader.read_file(&name).ok()?;
+            parse_comic_info(&bytes)
+        });
+
+        Ok(Self {
+            backend: ArchiveBackend::SevenZ { reader, names },
+            comic_info,
+        })
+    }
+
+    fn open_rar(path: &Path) -> Result<Self, String> {
+        let mut archive = unrar::Archive::new(path)
+            .open_for_processing()
+            .map_err(|e| format!("Failed to read RAR/CBR archive: {e}"))?;
+
+        let mut names = Vec::new();
+        let mut comic_info: Option<ComicInfo> = None;
+
+        while let Some(header) = archive
+            .read_header()
+            .map_err(|e| format!("Failed to inspect RAR entry: {e}"))?
+        {
+            let entry = header.entry();
+            let name = entry.filename.to_string_lossy().into_owned();
+            let is_file = entry.is_file() && !is_ignored_path(&name);
+
+            if is_file && comic_info.is_none() && is_comic_info(&name) {
+                let (bytes, next) = header
+                    .read()
+                    .map_err(|e| format!("Failed to read ComicInfo.xml: {e}"))?;
+                comic_info = parse_comic_info(&bytes);
+                archive = next;
+            } else {
+                if is_file && is_supported_image(&name) {
+                    names.push(name);
+                }
+                archive = header
+                    .skip()
+                    .map_err(|e| format!("Failed to skip RAR entry: {e}"))?;
+            }
+        }
+
+        if names.is_empty() {
+            return Err("No supported images found in this archive.".into());
+        }
+
+        names.sort_by(|a, b| natord::compare(a, b));
+
+        Ok(Self {
+            backend: ArchiveBackend::Rar {
+                path: path.to_path_buf(),
+                names,
+            },
+            comic_info,
+        })
     }
 
     pub fn page_count(&self) -> usize {
-        self.pages.len()
+        match &self.backend {
+            ArchiveBackend::Zip { zip_indices, .. } => zip_indices.len(),
+            ArchiveBackend::SevenZ { names, .. } => names.len(),
+            ArchiveBackend::Rar { names, .. } => names.len(),
+        }
+    }
+
+    pub fn comic_info(&self) -> Option<&ComicInfo> {
+        self.comic_info.as_ref()
     }
 
     pub fn load_page(&mut self, index: usize) -> Result<image::RgbaImage, String> {
-        let page = self
-            .pages
-            .get(index)
-            .ok_or_else(|| format!("Page index {index} out of bounds"))?;
-
-        let mut entry = self
-            .archive
-            .by_index(page.zip_index)
-            .map_err(|e| format!("Failed to read '{}': {e}", page.name))?;
-
-        let capacity = entry.size().min(MAX_PREALLOC_BYTES) as usize;
-        let mut bytes = Vec::with_capacity(capacity);
-        entry
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("Failed to decompress '{}': {e}", page.name))?;
+        let bytes = match &mut self.backend {
+            ArchiveBackend::Zip {
+                archive,
+                zip_indices,
+            } => {
+                let &zip_index = zip_indices
+                    .get(index)
+                    .ok_or_else(|| format!("Page index {index} out of bounds"))?;
+                let mut entry = archive
+                    .by_index(zip_index)
+                    .map_err(|e| format!("Failed to read page {}: {e}", index + 1))?;
+                let capacity = entry.size().min(MAX_PREALLOC_BYTES) as usize;
+                let mut buf = Vec::with_capacity(capacity);
+                entry
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("Failed to decompress page {}: {e}", index + 1))?;
+                buf
+            }
+            ArchiveBackend::SevenZ { reader, names } => {
+                let name = names
+                    .get(index)
+                    .ok_or_else(|| format!("Page index {index} out of bounds"))?;
+                reader
+                    .read_file(name)
+                    .map_err(|e| format!("Failed to decompress '{name}': {e}"))?
+            }
+            ArchiveBackend::Rar { path, names } => {
+                let target = names
+                    .get(index)
+                    .ok_or_else(|| format!("Page index {index} out of bounds"))?;
+                read_rar_entry(path, target)?
+            }
+        };
 
         let decoded = image::load_from_memory(&bytes)
-            .map_err(|e| format!("Failed to decode '{}': {e}", page.name))?;
-
+            .map_err(|e| format!("Failed to decode page {}: {e}", index + 1))?;
         Ok(decoded.to_rgba8())
     }
+}
+
+fn read_rar_entry(path: &Path, target: &str) -> Result<Vec<u8>, String> {
+    let mut archive = unrar::Archive::new(path)
+        .open_for_processing()
+        .map_err(|e| format!("Failed to reopen RAR archive: {e}"))?;
+
+    while let Some(header) = archive
+        .read_header()
+        .map_err(|e| format!("Failed to read RAR header: {e}"))?
+    {
+        let name = header.entry().filename.to_string_lossy();
+        if name == target {
+            let (bytes, _) = header
+                .read()
+                .map_err(|e| format!("Failed to decompress '{target}': {e}"))?;
+            return Ok(bytes);
+        }
+        archive = header
+            .skip()
+            .map_err(|e| format!("Failed to skip RAR entry: {e}"))?;
+    }
+
+    Err(format!("Entry '{target}' not found in RAR archive"))
+}
+
+fn detect_format(path: &Path) -> Result<ArchiveFormat, String> {
+    let mut file = File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
+    let mut magic = [0u8; 8];
+    let n = file.read(&mut magic).unwrap_or(0);
+
+    if n >= 4 && &magic[..4] == b"PK\x03\x04" {
+        return Ok(ArchiveFormat::Zip);
+    }
+    if n >= 6 && &magic[..6] == b"7z\xBC\xAF\x27\x1C" {
+        return Ok(ArchiveFormat::SevenZ);
+    }
+    if n >= 7 && &magic[..7] == b"Rar!\x1A\x07\x00"
+        || n >= 8 && &magic[..8] == b"Rar!\x1A\x07\x01\x00"
+    {
+        return Ok(ArchiveFormat::Rar);
+    }
+
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("cbz" | "zip") => Ok(ArchiveFormat::Zip),
+        Some("cb7" | "7z") => Ok(ArchiveFormat::SevenZ),
+        Some("cbr" | "rar") => Ok(ArchiveFormat::Rar),
+        _ => Err("Unsupported archive format.".into()),
+    }
+}
+
+fn parse_comic_info(bytes: &[u8]) -> Option<ComicInfo> {
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().trim_text(true);
+
+    let mut info = ComicInfo::default();
+    let mut current_tag: Option<String> = None;
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                current_tag = Some(name);
+            }
+            Ok(Event::Text(e)) => {
+                if let Some(tag) = current_tag.as_deref() {
+                    if let Ok(text) = e.unescape() {
+                        let value = text.trim();
+                        if !value.is_empty() {
+                            match tag {
+                                "Series" => info.series = Some(value.to_string()),
+                                "Number" => info.number = Some(value.to_string()),
+                                "Title" => info.title = Some(value.to_string()),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(_)) => current_tag = None,
+            Ok(Event::Eof) => break,
+            Err(_) => return None,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if info.series.is_some() || info.number.is_some() || info.title.is_some() {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+fn is_ignored_path(name: &str) -> bool {
+    name.starts_with("__MACOSX/") || name.starts_with("__MACOSX\\")
+}
+
+fn is_comic_info(name: &str) -> bool {
+    Path::new(name)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .is_some_and(|f| f.eq_ignore_ascii_case("ComicInfo.xml"))
 }
 
 fn is_supported_image(name: &str) -> bool {

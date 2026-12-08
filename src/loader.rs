@@ -1,4 +1,4 @@
-use crate::archive::CbzArchive;
+use crate::archive::{ComicArchive, ComicInfo};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -14,6 +14,7 @@ pub enum WorkerEvent {
         generation: u64,
         path: PathBuf,
         total_pages: usize,
+        comic_info: Option<ComicInfo>,
     },
     PageReady {
         generation: u64,
@@ -53,7 +54,7 @@ impl PageLoader {
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
 
         thread::spawn(move || {
-            let mut archive: Option<CbzArchive> = None;
+            let mut archive: Option<ComicArchive> = None;
             let mut current_gen: u64 = 0;
             let mut pending: VecDeque<WorkerCmd> = VecDeque::new();
 
@@ -85,14 +86,16 @@ impl PageLoader {
                 match cmd {
                     WorkerCmd::Open { generation, path } => {
                         current_gen = generation;
-                        match CbzArchive::open(&path) {
-                            Ok(cbz) => {
-                                let total_pages = cbz.page_count();
-                                archive = Some(cbz);
+                        match ComicArchive::open(&path) {
+                            Ok(opened) => {
+                                let total_pages = opened.page_count();
+                                let comic_info = opened.comic_info().cloned();
+                                archive = Some(opened);
                                 let _ = event_tx.send(WorkerEvent::Opened {
                                     generation,
                                     path,
                                     total_pages,
+                                    comic_info,
                                 });
                             }
                             Err(message) => {
