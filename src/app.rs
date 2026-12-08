@@ -377,6 +377,16 @@ impl CbzApp {
         }
 
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::drag());
+
+        let ctrl_held = ui.input(|i| i.modifiers.ctrl);
+        let can_pan = match self.settings.pan_mode {
+            PanMode::CtrlDrag => ctrl_held,
+            PanMode::Drag => true,
+        };
+        if response.dragged() && can_pan {
+            self.pan += response.drag_delta();
+        }
+
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         let painter = ui.painter_at(rect);
 
@@ -442,15 +452,6 @@ impl CbzApp {
                     _ => draw_loading(&painter, rect),
                 }
             }
-        }
-
-        let ctrl_held = ui.input(|i| i.modifiers.ctrl);
-        let can_pan = match self.settings.pan_mode {
-            PanMode::CtrlDrag => ctrl_held,
-            PanMode::Drag => true,
-        };
-        if response.dragged() && can_pan {
-            self.pan += response.drag_delta();
         }
 
         // Draw hover-only left/right navigation arrows on top of the canvas.
@@ -761,6 +762,9 @@ impl eframe::App for CbzApp {
                         .clicked()
                     {
                         self.show_about = !self.show_about;
+                        if self.show_about {
+                            self.show_settings = false;
+                        }
                     }
 
                    /* if let Some(name) = self
@@ -845,8 +849,8 @@ fn fit_size(image_size: egui::Vec2, viewport: egui::Vec2) -> egui::Vec2 {
 }
 
 fn clamp_pan(pan: egui::Vec2, content_size: egui::Vec2, viewport: egui::Vec2) -> egui::Vec2 {
-    let max_x = ((content_size.x - viewport.x) * 0.5).max(0.0);
-    let max_y = ((content_size.y - viewport.y) * 0.5).max(0.0);
+    let max_x = ((content_size.x + viewport.x) * 0.5 - 60.0).max(0.0);
+    let max_y = ((content_size.y + viewport.y) * 0.5 - 60.0).max(0.0);
     egui::vec2(pan.x.clamp(-max_x, max_x), pan.y.clamp(-max_y, max_y))
 }
 
