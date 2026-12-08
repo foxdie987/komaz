@@ -694,7 +694,11 @@ impl eframe::App for CbzApp {
             egui::Panel::top("top_bar").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if ui
-                        .button(format!("Open ({})", hotkeys::primary_label(Action::Open)))
+                        .button("Open")
+                        .on_hover_text(format!(
+                            "Open comic archive ({})",
+                            hotkeys::primary_label(Action::Open)
+                        ))
                         .clicked()
                     {
                         self.pick_file();
@@ -702,57 +706,67 @@ impl eframe::App for CbzApp {
 
                     ui.separator();
 
-                    let spread_key = hotkeys::primary_label(Action::ToggleSpread);
                     let spread_label = match self.spread_mode {
-                        SpreadMode::Single => format!("Mode: 1 Page ({spread_key})"),
-                        SpreadMode::Double => format!("Mode: 2 Pages ({spread_key})"),
+                        SpreadMode::Single => "1 Page",
+                        SpreadMode::Double => "2 Pages",
                     };
-                    if ui.button(spread_label).clicked() {
+                    if ui
+                        .button(spread_label)
+                        .on_hover_text(format!(
+                            "Toggle 1-Page / 2-Page spread ({})",
+                            hotkeys::primary_label(Action::ToggleSpread)
+                        ))
+                        .clicked()
+                    {
                         self.toggle_spread_mode();
                     }
 
-                    let rtl_key = hotkeys::primary_label(Action::ToggleRtl);
-                    let rtl_label = if self.rtl_mode {
-                        format!("Dir: RTL ({rtl_key})")
-                    } else {
-                        format!("Dir: LTR ({rtl_key})")
-                    };
-                    if ui.button(rtl_label).clicked() {
+                    let rtl_label = if self.rtl_mode { "RTL" } else { "LTR" };
+                    if ui
+                        .button(rtl_label)
+                        .on_hover_text(format!(
+                            "Toggle Manga Right-to-Left ({})",
+                            hotkeys::primary_label(Action::ToggleRtl)
+                        ))
+                        .clicked()
+                    {
                         self.rtl_mode = !self.rtl_mode;
                     }
 
                     ui.separator();
 
-                    if ui.button("-").on_hover_text("Zoom out").clicked() {
+                    if ui
+                        .button("-")
+                        .on_hover_text("Zoom out (Ctrl + Scroll)")
+                        .clicked()
+                    {
                         self.apply_zoom(0.8);
                     }
                     let zoom_pct = format!("{}%", (self.zoom * 100.0).round() as u32);
                     if ui
                         .button(zoom_pct)
-                        .on_hover_text("Reset zoom and pan")
-                        .clicked()
-                    {
-                        self.reset_view();
-                    }
-                    if ui.button("+").on_hover_text("Zoom in").clicked() {
-                        self.apply_zoom(1.25);
-                    }
-
-                    ui.separator();
-
-                    if ui
-                        .button(format!(
-                            "Reset View ({})",
+                        .on_hover_text(format!(
+                            "Reset zoom and pan ({})",
                             hotkeys::primary_label(Action::Escape)
                         ))
                         .clicked()
                     {
                         self.reset_view();
                     }
+                    if ui
+                        .button("+")
+                        .on_hover_text("Zoom in (Ctrl + Scroll)")
+                        .clicked()
+                    {
+                        self.apply_zoom(1.25);
+                    }
+
+                    ui.separator();
 
                     if ui
-                        .button(format!(
-                            "Fullscreen ({})",
+                        .button("Fullscreen")
+                        .on_hover_text(format!(
+                            "Toggle Fullscreen ({})",
                             hotkeys::primary_label(Action::ToggleFullscreen)
                         ))
                         .clicked()
@@ -761,8 +775,9 @@ impl eframe::App for CbzApp {
                     }
 
                     if ui
-                        .button(format!(
-                            "Hide HUD ({})",
+                        .button("Hide HUD")
+                        .on_hover_text(format!(
+                            "Hide toolbar ({})",
                             hotkeys::primary_label(Action::ToggleHud)
                         ))
                         .clicked()
@@ -771,8 +786,9 @@ impl eframe::App for CbzApp {
                     }
 
                     if ui
-                        .button(format!(
-                            "Settings ({})",
+                        .button("Settings")
+                        .on_hover_text(format!(
+                            "Open settings ({})",
                             hotkeys::primary_label(Action::ToggleSettings)
                         ))
                         .clicked()
@@ -784,8 +800,9 @@ impl eframe::App for CbzApp {
                     }
 
                     if ui
-                        .button(format!(
-                            "About ({})",
+                        .button("About")
+                        .on_hover_text(format!(
+                            "About Komaz & hotkeys ({})",
                             hotkeys::primary_label(Action::ToggleAbout)
                         ))
                         .clicked()
@@ -819,8 +836,9 @@ impl eframe::App for CbzApp {
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
                 .show(&ctx, |ui| {
                     if ui
-                        .button(format!(
-                            "Show HUD ({})",
+                        .button("Show HUD")
+                        .on_hover_text(format!(
+                            "Show toolbar ({})",
                             hotkeys::primary_label(Action::ToggleHud)
                         ))
                         .clicked()
