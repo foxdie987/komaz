@@ -14,6 +14,7 @@ enum PanMode {
 struct AppSettings {
     zoom_sensitivity: f32,
     pan_mode: PanMode,
+    always_show_slider: bool,
 }
 
 impl Default for AppSettings {
@@ -21,6 +22,7 @@ impl Default for AppSettings {
         Self {
             zoom_sensitivity: 1.0,
             pan_mode: PanMode::CtrlDrag,
+            always_show_slider: false,
         }
     }
 }
@@ -44,6 +46,7 @@ pub struct CbzApp {
     show_about: bool,
     settings: AppSettings,
     show_settings: bool,
+    dragging_slider: bool,
     zoom: f32,
     pan: egui::Vec2,
     is_fullscreen: bool,
@@ -67,6 +70,7 @@ impl CbzApp {
             show_hud: true,
             settings: AppSettings::default(),
             show_settings: false,
+            dragging_slider: false,
             show_about: false,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
@@ -534,6 +538,10 @@ impl CbzApp {
                             );
                         });
                         ui.end_row();
+
+                        ui.label("Page slider:");
+                        ui.checkbox(&mut self.settings.always_show_slider, "Always show");
+                        ui.end_row();
                     });
 
                 ui.add_space(10.0);
@@ -621,13 +629,45 @@ impl CbzApp {
 
         self.show_about = open && !close_clicked;
     }
+
+    fn draw_page_slider(&mut self, ui: &mut egui::Ui) -> bool {
+        ui.horizontal(|ui| {
+            let mut page_display = self.current_page + 1;
+            let slider = egui::Slider::new(&mut page_display, 1..=self.total_pages)
+                .show_value(false);
+
+            ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(80.0);
+            let resp = ui.add(slider);
+            if resp.changed() {
+                self.go_to_page(page_display - 1);
+            }
+
+            let page_label = match self.spread_mode {
+                SpreadMode::Double if self.current_page + 1 < self.total_pages => {
+                    format!(
+                        "{}-{} / {}",
+                        self.current_page + 1,
+                        self.current_page + 2,
+                        self.total_pages
+                    )
+                }
+                _ => format!("{} / {}", self.current_page + 1, self.total_pages),
+            };
+            ui.label(page_label);
+            resp.dragged()
+        })
+        .inner
+    }
 }
 
 impl eframe::App for CbzApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let viewport_rect = ui.max_rect();
         self.handle_worker_events(&ctx);
         self.handle_input(&ctx);
+
+        let dock_slider = self.show_hud && self.settings.always_show_slider && self.total_pages > 0;
 
         if self.show_hud {
             egui::Panel::top("top_bar").show(ui, |ui| {
@@ -713,7 +753,7 @@ impl eframe::App for CbzApp {
                         self.show_about = !self.show_about;
                     }
 
-                    if let Some(name) = self
+                   /* if let Some(name) = self
                         .current_file
                         .as_ref()
                         .and_then(|p| p.file_name())
@@ -722,35 +762,13 @@ impl eframe::App for CbzApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(name);
                         });
-                    }
+                    } */
                 });
             });
 
-            if self.total_pages > 0 {
+            if dock_slider {
                 egui::Panel::bottom("bottom_bar").show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let mut page_display = self.current_page + 1;
-                        let slider = egui::Slider::new(&mut page_display, 1..=self.total_pages)
-                            .show_value(false);
-
-                        ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(80.0);
-                        if ui.add(slider).changed() {
-                            self.go_to_page(page_display - 1);
-                        }
-
-                        let page_label = match self.spread_mode {
-                            SpreadMode::Double if self.current_page + 1 < self.total_pages => {
-                                format!(
-                                    "{}-{} / {}",
-                                    self.current_page + 1,
-                                    self.current_page + 2,
-                                    self.total_pages
-                                )
-                            }
-                            _ => format!("{} / {}", self.current_page + 1, self.total_pages),
-                        };
-                        ui.label(page_label);
-                    });
+                    self.dragging_slider = self.draw_page_slider(ui);
                 });
             }
         } else if ctx.input(|i| {
@@ -778,6 +796,30 @@ impl eframe::App for CbzApp {
             .show(ui, |ui| {
                 self.draw_canvas(ui);
             });
+
+        if self.total_pages > 0 && !dock_slider {
+            let hover_bottom = !self.show_about
+                && !self.show_settings
+                && ctx.input(|i| {
+                    i.pointer
+                        .hover_pos()
+                        .is_some_and(|pos| pos.y >= viewport_rect.bottom() - 60.0)
+                });
+
+            if hover_bottom || self.dragging_slider {
+                egui::Area::new(egui::Id::unique("bottom_slider_overlay"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -10.0))
+                    .show(&ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_width((viewport_rect.width() - 40.0).max(200.0));
+                            self.dragging_slider = self.draw_page_slider(ui);
+                        });
+                    });
+            } else {
+                self.dragging_slider = false;
+            }
+        }    
 
         self.draw_settings_window(&ctx);    
         self.draw_about_window(&ctx);
