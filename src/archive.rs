@@ -1,5 +1,5 @@
-use quick_xml::events::Event;
 use quick_xml::Reader;
+use quick_xml::events::Event;
 use sevenz_rust2::{ArchiveReader as SevenZReader, Password};
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -46,7 +46,7 @@ enum ArchiveBackend {
         pages: Vec<Vec<u8>>,
     },
     SevenZStream {
-        reader: SevenZReader<BufReader<File>>,
+        reader: Box<SevenZReader<BufReader<File>>>,
         names: Vec<String>,
     },
     Rar {
@@ -208,7 +208,10 @@ impl ComicArchive {
         });
 
         Ok(Self {
-            backend: ArchiveBackend::SevenZStream { reader, names },
+            backend: ArchiveBackend::SevenZStream {
+                reader: Box::new(reader),
+                names,
+            },
             comic_info,
         })
     }
@@ -393,16 +396,16 @@ fn parse_comic_info(bytes: &[u8]) -> Option<ComicInfo> {
                 current_tag = Some(name);
             }
             Ok(Event::Text(e)) => {
-                if let Some(tag) = current_tag.as_deref() {
-                    if let Ok(text) = e.unescape() {
-                        let value = text.trim();
-                        if !value.is_empty() {
-                            match tag {
-                                "Series" => info.series = Some(value.to_string()),
-                                "Number" => info.number = Some(value.to_string()),
-                                "Title" => info.title = Some(value.to_string()),
-                                _ => {}
-                            }
+                if let Some(tag) = current_tag.as_deref()
+                    && let Ok(text) = e.unescape()
+                {
+                    let value = text.trim();
+                    if !value.is_empty() {
+                        match tag {
+                            "Series" => info.series = Some(value.to_string()),
+                            "Number" => info.number = Some(value.to_string()),
+                            "Title" => info.title = Some(value.to_string()),
+                            _ => {}
                         }
                     }
                 }

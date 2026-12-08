@@ -120,13 +120,15 @@ pub fn poll_actions(ctx: &egui::Context, rtl_mode: bool) -> Vec<Action> {
         }
 
         for kb in KEYBINDS {
-            if i.modifiers.ctrl == kb.ctrl && kb.keys.iter().any(|&k| i.key_pressed(k)) {
-                if !actions.contains(&kb.action) {
+            if i.modifiers.ctrl == kb.ctrl
+                && kb.keys.iter().any(|&k| i.key_pressed(k))
+                && !actions.contains(&kb.action)
+            {
+                {
                     actions.push(kb.action);
                 }
             }
         }
-
         actions
     })
 }

@@ -22,6 +22,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Komaz",
         options,
-        Box::new(move |cc| Ok(Box::new(app::CbzApp::new(cc.egui_ctx.clone(), initial_file)))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::CbzApp::new(
+                cc.egui_ctx.clone(),
+                initial_file,
+            )))
+        }),
     )
 }

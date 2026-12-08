@@ -1,7 +1,7 @@
+use crate::hotkeys::{self, Action};
 use crate::loader::{PageLoader, WorkerEvent};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use crate::hotkeys::{self, Action};
 
 /// Sliding VRAM cache window around `current_page`: keeps up to
 /// `CACHE_BEHIND + 1 + CACHE_AHEAD` textures resident (7 pages by default;
@@ -32,7 +32,6 @@ impl Default for AppSettings {
         }
     }
 }
-
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpreadMode {
@@ -107,9 +106,9 @@ impl CbzApp {
     }
 
     fn pick_file(&mut self) {
-    if let Some(path) = rfd::FileDialog::new()
-        .add_filter("Comic Archives", &["cbz", "zip", "cb7", "7z", "cbr", "rar"])
-        .pick_file()
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Comic Archives", &["cbz", "zip", "cb7", "7z", "cbr", "rar"])
+            .pick_file()
         {
             self.open_file(path);
         }
@@ -406,8 +405,7 @@ impl CbzApp {
                 if let Some(tex) = self.textures.get(&self.current_page) {
                     let img_size = fit_size(tex.size_vec2(), rect.size()) * self.zoom;
                     self.pan = clamp_pan(self.pan, img_size, rect.size());
-                    let img_rect =
-                        egui::Rect::from_center_size(rect.center() + self.pan, img_size);
+                    let img_rect = egui::Rect::from_center_size(rect.center() + self.pan, img_size);
                     painter.image(tex.id(), img_rect, uv, egui::Color32::WHITE);
                 } else {
                     draw_loading(&painter, rect);
@@ -477,8 +475,7 @@ impl CbzApp {
         if !allow_hover || self.total_pages <= 1 {
             return;
         }
-        let Some(pos) =
-            ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+        let Some(pos) = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
         else {
             return;
         };
@@ -596,7 +593,6 @@ impl CbzApp {
 
         let mut open = self.show_about;
         let mut close_clicked = false;
-        
 
         egui::Window::new("About Komaz")
             .open(&mut open)
@@ -655,8 +651,8 @@ impl CbzApp {
     fn draw_page_slider(&mut self, ui: &mut egui::Ui) -> bool {
         ui.horizontal(|ui| {
             let mut page_display = self.current_page + 1;
-            let slider = egui::Slider::new(&mut page_display, 1..=self.total_pages)
-                .show_value(false);
+            let slider =
+                egui::Slider::new(&mut page_display, 1..=self.total_pages).show_value(false);
 
             ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(80.0);
             let resp = ui.add(slider);
@@ -703,7 +699,7 @@ impl eframe::App for CbzApp {
 
                     ui.separator();
 
-                    let spread_key = hotkeys::primary_label(Action::ToggleSpread);    
+                    let spread_key = hotkeys::primary_label(Action::ToggleSpread);
                     let spread_label = match self.spread_mode {
                         SpreadMode::Single => format!("Mode: 1 Page ({spread_key})"),
                         SpreadMode::Double => format!("Mode: 2 Pages ({spread_key})"),
@@ -778,7 +774,7 @@ impl eframe::App for CbzApp {
                         }
                     }
 
-                   /* if let Some(name) = self
+                    /* if let Some(name) = self
                         .current_file
                         .as_ref()
                         .and_then(|p| p.file_name())
@@ -796,11 +792,7 @@ impl eframe::App for CbzApp {
                     self.dragging_slider = self.draw_page_slider(ui);
                 });
             }
-        } else if ctx.input(|i| {
-            i.pointer
-                .hover_pos()
-                .is_some_and(|pos| pos.y < 60.0)
-        }) {
+        } else if ctx.input(|i| i.pointer.hover_pos().is_some_and(|pos| pos.y < 60.0)) {
             egui::Area::new(egui::Id::unique("show_hud_overlay"))
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
                 .show(&ctx, |ui| {
@@ -844,9 +836,9 @@ impl eframe::App for CbzApp {
             } else {
                 self.dragging_slider = false;
             }
-        }    
+        }
 
-        self.draw_settings_window(&ctx);    
+        self.draw_settings_window(&ctx);
         self.draw_about_window(&ctx);
     }
 }
@@ -883,10 +875,8 @@ fn draw_arrow_button(ctx: &egui::Context, center: egui::Pos2, point_left: bool, 
         .order(egui::Order::Foreground)
         .fixed_pos(top_left)
         .show(ctx, |ui| {
-            let (btn_rect, resp) = ui.allocate_exact_size(
-                egui::vec2(radius * 2.0, radius * 2.0),
-                egui::Sense::click(),
-            );
+            let (btn_rect, resp) = ui
+                .allocate_exact_size(egui::vec2(radius * 2.0, radius * 2.0), egui::Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             let c = btn_rect.center();
 
