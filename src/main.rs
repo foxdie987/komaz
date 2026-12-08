@@ -4,6 +4,7 @@ mod app;
 mod archive;
 mod hotkeys;
 mod loader;
+mod state;
 
 use std::path::PathBuf;
 

@@ -1,5 +1,6 @@
 use crate::hotkeys::{self, Action};
 use crate::loader::{PageLoader, WorkerEvent};
+use crate::state::{AppSettings, AppState, PanMode};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -10,28 +11,6 @@ const CACHE_BEHIND: usize = 2;
 const CACHE_AHEAD: usize = 4;
 
 const GITHUB_URL: &str = env!("CARGO_PKG_REPOSITORY");
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PanMode {
-    CtrlDrag,
-    Drag,
-}
-
-struct AppSettings {
-    zoom_sensitivity: f32,
-    pan_mode: PanMode,
-    always_show_slider: bool,
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            zoom_sensitivity: 1.0,
-            pan_mode: PanMode::CtrlDrag,
-            always_show_slider: false,
-        }
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpreadMode {
@@ -59,10 +38,12 @@ pub struct CbzApp {
     textures: HashMap<usize, egui::TextureHandle>,
     in_flight: HashSet<usize>,
     page_errors: HashMap<usize, String>,
+    pending_resume_page: Option<usize>,
 }
 
 impl CbzApp {
     pub fn new(ctx: egui::Context, initial_file: Option<PathBuf>) -> Self {
+        let state = AppState::load();
         let loader = PageLoader::spawn(ctx);
         let mut app = Self {
             loader,
@@ -70,10 +51,11 @@ impl CbzApp {
             current_file: None,
             total_pages: 0,
             current_page: 0,
+            pending_resume_page: None,
             spread_mode: SpreadMode::Single,
             rtl_mode: false,
             show_hud: true,
-            settings: AppSettings::default(),
+            settings: state.settings,
             show_settings: false,
             dragging_slider: false,
             show_about: false,
@@ -88,11 +70,17 @@ impl CbzApp {
 
         if let Some(path) = initial_file {
             app.open_file(path);
+        } else if let Some(path) = state.last_file {
+            app.open_file_at(path, state.last_page);
         }
         app
     }
 
     fn open_file(&mut self, path: PathBuf) {
+        self.open_file_at(path, 0);
+    }
+
+    fn open_file_at(&mut self, path: PathBuf, start_page: usize) {
         self.generation = self.generation.wrapping_add(1);
         self.textures.clear();
         self.in_flight.clear();
@@ -100,7 +88,7 @@ impl CbzApp {
         self.current_file = None;
         self.total_pages = 0;
         self.current_page = 0;
-        self.reset_view();
+        self.pending_resume_page = Some(start_page);
         self.status_msg = Some(format!("Loading {}...", path.display()));
         self.loader.open(self.generation, path);
     }
@@ -248,7 +236,8 @@ impl CbzApp {
                     }
                     self.current_file = Some(path);
                     self.total_pages = total_pages;
-                    self.current_page = 0;
+                    let start_page = self.pending_resume_page.take().unwrap_or(0);
+                    self.current_page = self.normalize_page(start_page);
                     self.status_msg = None;
                     self.sync_cache();
                 }
@@ -264,6 +253,7 @@ impl CbzApp {
                     self.textures.insert(index, tex);
                 }
                 WorkerEvent::OpenError { message, .. } => {
+                    self.pending_resume_page = None;
                     self.status_msg = Some(message);
                 }
                 WorkerEvent::PageError { index, message, .. } => {
@@ -676,6 +666,15 @@ impl CbzApp {
         })
         .inner
     }
+
+    fn save_state(&self) {
+        let state = AppState {
+            settings: self.settings.clone(),
+            last_file: self.current_file.clone(),
+            last_page: self.current_page,
+        };
+        state.save();
+    }
 }
 
 impl eframe::App for CbzApp {
@@ -840,6 +839,10 @@ impl eframe::App for CbzApp {
 
         self.draw_settings_window(&ctx);
         self.draw_about_window(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_state();
     }
 }
 
