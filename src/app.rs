@@ -166,6 +166,11 @@ impl CbzApp {
         self.pan = egui::Vec2::ZERO;
     }
 
+    fn apply_zoom(&mut self, zoom_delta: f32) {
+        let scaled = zoom_delta.powf(self.settings.zoom_sensitivity);
+        self.zoom = (self.zoom * scaled).clamp(0.25, 5.0);
+    }
+
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.is_fullscreen = !self.is_fullscreen;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
@@ -323,8 +328,7 @@ impl CbzApp {
 
         let zoom_delta = ctx.input(|i| i.zoom_delta());
         if (zoom_delta - 1.0).abs() > f32::EPSILON {
-            let scaled = zoom_delta.powf(self.settings.zoom_sensitivity);
-            self.zoom = (self.zoom * scaled).clamp(0.25, 5.0);
+            self.apply_zoom(zoom_delta);
         }
     }
 
@@ -716,6 +720,25 @@ impl eframe::App for CbzApp {
                     if ui.button(rtl_label).clicked() {
                         self.rtl_mode = !self.rtl_mode;
                     }
+
+                    ui.separator();
+
+                    if ui.button("-").on_hover_text("Zoom out").clicked() {
+                        self.apply_zoom(0.8);
+                    }
+                    let zoom_pct = format!("{}%", (self.zoom * 100.0).round() as u32);
+                    if ui
+                        .button(zoom_pct)
+                        .on_hover_text("Reset zoom and pan")
+                        .clicked()
+                    {
+                        self.reset_view();
+                    }
+                    if ui.button("+").on_hover_text("Zoom in").clicked() {
+                        self.apply_zoom(1.25);
+                    }
+
+                    ui.separator();
 
                     if ui
                         .button(format!(

@@ -35,13 +35,13 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Resolves `<exe_dir>/config/state.json` for portable storage.
+    /// Resolves `<exe_dir>/config/komaz_state.json` for portable storage.
     pub fn path() -> PathBuf {
         let base_dir = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("."));
-        base_dir.join("config").join("state.json")
+        base_dir.join("config").join("komaz_state.json")
     }
 
     /// Loads state from disk, cleaning up `last_file` if it no longer exists.
@@ -60,7 +60,7 @@ impl AppState {
         }
         state
     }
-    /// Writes `state.json`, creating the `config/` directory if needed.
+    /// Writes `komaz_state.json`, creating the `config/` directory if needed.
     pub fn save(&self) {
         let path = Self::path();
         if let Some(parent) = path.parent() {
