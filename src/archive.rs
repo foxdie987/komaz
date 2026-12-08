@@ -53,7 +53,7 @@ impl CbzArchive {
         self.pages.len()
     }
 
-    pub fn load_page(&mut self, index: usize) -> Result<egui::ColorImage, String> {
+    pub fn load_page(&mut self, index: usize) -> Result<image::RgbaImage, String> {
         let page = self
             .pages
             .get(index)
@@ -72,10 +72,8 @@ impl CbzArchive {
 
         let decoded = image::load_from_memory(&bytes)
             .map_err(|e| format!("Failed to decode '{}': {e}", page.name))?;
-        let rgba = decoded.to_rgba8();
-        let size = [rgba.width() as usize, rgba.height() as usize];
 
-        Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+        Ok(decoded.to_rgba8())
     }
 }
 

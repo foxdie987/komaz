@@ -110,7 +110,12 @@ impl PageLoader {
                         }
                         if let Some(cbz) = archive.as_mut() {
                             match cbz.load_page(index) {
-                                Ok(image) => {
+                                Ok(rgba) => {
+                                    let size = [rgba.width() as usize, rgba.height() as usize];
+                                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                                        size,
+                                        rgba.as_raw(),
+                                    );
                                     let _ = event_tx.send(WorkerEvent::PageReady {
                                         generation,
                                         index,

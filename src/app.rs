@@ -3,6 +3,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use crate::hotkeys::{self, Action};
 
+/// Sliding VRAM cache window around `current_page`: keeps up to
+/// `CACHE_BEHIND + 1 + CACHE_AHEAD` textures resident (7 pages by default;
+/// ~168 MB VRAM for 2000x3000 RGBA scans, plus ~33% overhead for mipmaps).
+const CACHE_BEHIND: usize = 2;
+const CACHE_AHEAD: usize = 4;
+
 const GITHUB_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,8 +189,8 @@ impl CbzApp {
         if self.total_pages == 0 {
             return;
         }
-        let min_keep = self.current_page.saturating_sub(2);
-        let max_keep = (self.current_page + 4).min(self.total_pages - 1);
+        let min_keep = self.current_page.saturating_sub(CACHE_BEHIND);
+        let max_keep = (self.current_page + CACHE_AHEAD).min(self.total_pages - 1);
 
         self.textures
             .retain(|&idx, _| idx >= min_keep && idx <= max_keep);
@@ -193,12 +199,12 @@ impl CbzApp {
 
         // Request visible page(s) first, then upcoming and previous pages.
         let mut priority = vec![self.current_page];
-        for offset in [1, 2, 3] {
+        for offset in 1..=CACHE_AHEAD {
             if self.current_page + offset < self.total_pages {
                 priority.push(self.current_page + offset);
             }
         }
-        for offset in [1, 2] {
+        for offset in 1..=CACHE_BEHIND {
             if let Some(prev) = self.current_page.checked_sub(offset) {
                 priority.push(prev);
             }
@@ -242,7 +248,8 @@ impl CbzApp {
                     let tex = ctx.load_texture(
                         format!("page_{}_{index}", self.generation),
                         image,
-                        egui::TextureOptions::LINEAR,
+                        egui::TextureOptions::LINEAR
+                            .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
                     );
                     self.textures.insert(index, tex);
                 }
@@ -377,6 +384,7 @@ impl CbzApp {
             SpreadMode::Single => {
                 if let Some(tex) = self.textures.get(&self.current_page) {
                     let img_size = fit_size(tex.size_vec2(), rect.size()) * self.zoom;
+                    self.pan = clamp_pan(self.pan, img_size, rect.size());
                     let img_rect =
                         egui::Rect::from_center_size(rect.center() + self.pan, img_size);
                     painter.image(tex.id(), img_rect, uv, egui::Color32::WHITE);
@@ -410,6 +418,7 @@ impl CbzApp {
                         let r_draw = egui::vec2(norm_r_w * base_h, base_h);
                         let total_w = l_draw.x + gap + r_draw.x;
 
+                        self.pan = clamp_pan(self.pan, egui::vec2(total_w, base_h), rect.size());
                         let center = rect.center() + self.pan;
                         let left_x = center.x - total_w * 0.5;
                         let top_y = center.y - base_h * 0.5;
@@ -425,6 +434,7 @@ impl CbzApp {
                     }
                     (Some(first_tex), None) if self.current_page + 1 >= self.total_pages => {
                         let img_size = fit_size(first_tex.size_vec2(), rect.size()) * self.zoom;
+                        self.pan = clamp_pan(self.pan, img_size, rect.size());
                         let img_rect =
                             egui::Rect::from_center_size(rect.center() + self.pan, img_size);
                         painter.image(first_tex.id(), img_rect, uv, egui::Color32::WHITE);
@@ -832,6 +842,12 @@ fn fit_size(image_size: egui::Vec2, viewport: egui::Vec2) -> egui::Vec2 {
     }
     let scale = (viewport.x / image_size.x).min(viewport.y / image_size.y);
     image_size * scale
+}
+
+fn clamp_pan(pan: egui::Vec2, content_size: egui::Vec2, viewport: egui::Vec2) -> egui::Vec2 {
+    let max_x = ((content_size.x - viewport.x) * 0.5).max(0.0);
+    let max_y = ((content_size.y - viewport.y) * 0.5).max(0.0);
+    egui::vec2(pan.x.clamp(-max_x, max_x), pan.y.clamp(-max_y, max_y))
 }
 
 fn draw_loading(painter: &egui::Painter, rect: egui::Rect) {
