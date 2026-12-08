@@ -66,6 +66,7 @@ cargo run --release -- /path/to/comic.cbz
 - `src/main.rs` — Application entry point, CLI argument handling, and `eframe` window configuration.
 - `src/app.rs` — UI state, `egui` rendering (canvas, spreads, HUD, hover arrows), input handling, and VRAM texture caching.
 - `src/loader.rs` — Background worker thread and channel-based message passing for non-blocking archive loading and image decoding.
+- `src/hotkeys.rs` — Centralized keybind definitions, RTL-aware keyboard input polling, and formatted shortcut labels for the HUD and About dialog.
 - `src/archive.rs` — ZIP/CBZ archive reader, natural page sorting, and image decoding.
 
 ## License
