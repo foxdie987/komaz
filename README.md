@@ -26,7 +26,7 @@ Komaz is designed for distraction-free reading with asynchronous page decoding, 
 | **Toggle 1-Page / 2-Page Spread** | `D` |
 | **Toggle LTR / RTL Direction** | `M` |
 | **Toggle Fullscreen** | `F` or `F11` |
-| **Toggle HUD** | `H` or `Tab` |
+| **Toggle HUD** | `H` |
 | **Zoom In / Out** | `Ctrl + Mouse Wheel` |
 | **Pan** | Click and Drag |
 | **Exit Fullscreen / Reset View** | `Esc` *(exits fullscreen first; otherwise resets zoom & pan)* |
