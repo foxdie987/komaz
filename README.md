@@ -1,6 +1,6 @@
 # Komaz
 
-A fast, lightweight, native CBZ comic and manga reader built with Rust and [`egui`](https://github.com/emilk/egui).
+A fast, lightweight, native comic and manga reader for `CBZ`, `CBR`, `CB7`, `ZIP`, and `RAR` archives, built with Rust and [`egui`](https://github.com/emilk/egui).
 
 Komaz is designed for distraction-free reading with asynchronous page decoding, a sliding-window texture cache for smooth page turns, and full support for double-page spreads and right-to-left (RTL) manga layouts.
 
