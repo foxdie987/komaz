@@ -6,7 +6,7 @@ Komaz is designed for distraction-free reading with asynchronous page decoding, 
 
 ## Features
 
-- **Archive & Image Support**: Opens `.cbz` and `.zip` archives containing `JPG`, `JPEG`, `PNG`, `WebP`, `GIF`, or `BMP` images. Automatically ignores `__MACOSX/` entries and sorts pages using natural ordering (`natord`).
+- **Wide Archive & Image Support**: Opens `.cbz`, `.cbr`, `.cb7`, `.7z`, `.zip`, and `.rar` archives containing `JPG`, `JPEG`, `PNG`, `WebP`, `GIF`, or `BMP` images. Automatically ignores `__MACOSX/` entries and sorts pages using natural ordering (`natord`).
 - **Reading Modes**:
   - **Single & Double-Page Spreads**: Switch seamlessly between 1-page and 2-page views.
   - **LTR & RTL Support**: Flip reading direction for Western comics (Left-to-Right) or manga (Right-to-Left), updating both page layout and navigation controls.
@@ -72,6 +72,8 @@ cargo run --release -- /path/to/comic.cbz
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).
+
+RAR/CBR decompression relies on the UnRAR library, which is distributed under its own restricted license (decompression only; the RAR compression algorithm may not be reimplemented). See [`unrar`](https://crates.io/crates/unrar) for details.
 
 ---
 [![Latest Release](https://img.shields.io/github/v/release/foxdie987/komaz)](https://github.com/foxdie987/komaz/releases/latest)
