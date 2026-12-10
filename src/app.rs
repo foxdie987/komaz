@@ -39,11 +39,15 @@ pub struct CbzApp {
     in_flight: HashSet<usize>,
     page_errors: HashMap<usize, String>,
     pending_resume_page: Option<usize>,
+    resume_target: Option<(PathBuf, usize)>,
 }
 
 impl CbzApp {
     pub fn new(ctx: egui::Context, initial_file: Option<PathBuf>) -> Self {
         let state = AppState::load();
+        let auto_resume = state.settings.auto_resume;
+        let resume_target = state.last_file.map(|path| (path, state.last_page));
+
         let loader = PageLoader::spawn(ctx);
         let mut app = Self {
             loader,
@@ -52,6 +56,7 @@ impl CbzApp {
             total_pages: 0,
             current_page: 0,
             pending_resume_page: None,
+            resume_target: None,
             spread_mode: SpreadMode::Single,
             rtl_mode: false,
             show_hud: true,
@@ -70,8 +75,12 @@ impl CbzApp {
 
         if let Some(path) = initial_file {
             app.open_file(path);
-        } else if let Some(path) = state.last_file {
-            app.open_file_at(path, state.last_page);
+        } else if let Some((path, page)) = resume_target {
+            if auto_resume {
+                app.open_file_at(path, page);
+            } else {
+                app.resume_target = Some((path, page));
+            }
         }
         app
     }
@@ -240,6 +249,7 @@ impl CbzApp {
                         )));
                     }
                     self.current_file = Some(path);
+                    self.resume_target = None;
                     self.total_pages = total_pages;
                     let start_page = self.pending_resume_page.take().unwrap_or(0);
                     self.current_page = self.normalize_page(start_page);
@@ -335,17 +345,44 @@ impl CbzApp {
     fn draw_canvas(&mut self, ui: &mut egui::Ui) {
         if self.total_pages == 0 {
             let rect = ui.max_rect();
-            let msg = self
-                .status_msg
-                .as_deref()
-                .unwrap_or("Drop a comic archive (.cbz, .cbr, .cb7) here or press Ctrl+O to open");
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                msg,
-                egui::FontId::proportional(18.0),
-                egui::Color32::LIGHT_GRAY,
-            );
+            ui.vertical_centered(|ui| {
+                ui.add_space((rect.height() * 0.42).max(20.0));
+                let msg = self.status_msg.as_deref().unwrap_or(
+                    "Drop a comic archive (.cbz, .cbr, .cb7) here or press Ctrl+O to open",
+                );
+                ui.label(
+                    egui::RichText::new(msg)
+                        .size(18.0)
+                        .color(egui::Color32::LIGHT_GRAY),
+                );
+
+                if self.status_msg.is_none()
+                    && let Some((path, page)) = self.resume_target.clone()
+                {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("last comic");
+
+                    ui.add_space(16.0);
+                    let btn = egui::Button::new(
+                        egui::RichText::new(format!(
+                            "Continue reading: {name} (Page {})",
+                            page + 1
+                        ))
+                        .size(15.0),
+                    )
+                    .min_size(egui::vec2(0.0, 34.0));
+
+                    if ui
+                        .add(btn)
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                    {
+                        self.open_file_at(path, page);
+                    }
+                }
+            });
             return;
         }
 
@@ -555,6 +592,10 @@ impl CbzApp {
                         ui.label("Page slider:");
                         ui.checkbox(&mut self.settings.always_show_slider, "Always show");
                         ui.end_row();
+
+                        ui.label("Startup:");
+                        ui.checkbox(&mut self.settings.auto_resume, "Auto-resume last comic");
+                        ui.end_row();
                     });
 
                 ui.add_space(10.0);
@@ -672,10 +713,18 @@ impl CbzApp {
     }
 
     fn save_state(&self) {
+        let (last_file, last_page) = if let Some(ref file) = self.current_file {
+            (Some(file.clone()), self.current_page)
+        } else if let Some((ref file, page)) = self.resume_target {
+            (Some(file.clone()), page)
+        } else {
+            (None, 0)
+        };
+
         let state = AppState {
             settings: self.settings.clone(),
-            last_file: self.current_file.clone(),
-            last_page: self.current_page,
+            last_file,
+            last_page,
         };
         state.save();
     }

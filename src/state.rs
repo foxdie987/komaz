@@ -14,6 +14,7 @@ pub struct AppSettings {
     pub zoom_sensitivity: f32,
     pub pan_mode: PanMode,
     pub always_show_slider: bool,
+    pub auto_resume: bool,
 }
 
 impl Default for AppSettings {
@@ -22,6 +23,7 @@ impl Default for AppSettings {
             zoom_sensitivity: 1.0,
             pan_mode: PanMode::CtrlDrag,
             always_show_slider: false,
+            auto_resume: false,
         }
     }
 }
