@@ -8,11 +8,18 @@ pub enum PanMode {
     Drag,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PageNavMode {
+    ClickZones,
+    ArrowButtons,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub zoom_sensitivity: f32,
     pub pan_mode: PanMode,
+    pub page_nav_mode: PageNavMode,
     pub always_show_slider: bool,
     pub auto_resume: bool,
 }
@@ -22,6 +29,7 @@ impl Default for AppSettings {
         Self {
             zoom_sensitivity: 1.0,
             pan_mode: PanMode::CtrlDrag,
+            page_nav_mode: PageNavMode::ClickZones,
             always_show_slider: false,
             auto_resume: false,
         }
@@ -62,6 +70,7 @@ impl AppState {
         }
         state
     }
+
     /// Writes `komaz_state.json`, creating the `config/` directory if needed.
     pub fn save(&self) {
         let path = Self::path();

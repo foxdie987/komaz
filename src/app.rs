@@ -1,6 +1,6 @@
 use crate::hotkeys::{self, Action};
 use crate::loader::{PageLoader, WorkerEvent};
-use crate::state::{AppSettings, AppState, PanMode};
+use crate::state::{AppSettings, AppState, PageNavMode, PanMode};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -33,7 +33,7 @@ pub struct CbzApp {
     dragging_slider: bool,
     zoom: f32,
     pan: egui::Vec2,
-    is_fullscreen: bool,
+    fullscreen_fallback: bool,
     status_msg: Option<String>,
     textures: HashMap<usize, egui::TextureHandle>,
     in_flight: HashSet<usize>,
@@ -66,7 +66,7 @@ impl CbzApp {
             show_about: false,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
-            is_fullscreen: false,
+            fullscreen_fallback: false,
             status_msg: None,
             textures: HashMap::new(),
             in_flight: HashSet::new(),
@@ -170,6 +170,32 @@ impl CbzApp {
         self.go_to_page(self.current_page.saturating_sub(self.step_size()));
     }
 
+    fn can_navigate_sides(&self) -> (bool, bool) {
+        let can_prev = self.current_page > 0;
+        let can_next = self.current_page + self.step_size() < self.total_pages;
+        if self.rtl_mode {
+            (can_next, can_prev)
+        } else {
+            (can_prev, can_next)
+        }
+    }
+
+    fn navigate_left(&mut self) {
+        if self.rtl_mode {
+            self.next_page();
+        } else {
+            self.prev_page();
+        }
+    }
+
+    fn navigate_right(&mut self) {
+        if self.rtl_mode {
+            self.prev_page();
+        } else {
+            self.next_page();
+        }
+    }
+
     fn reset_view(&mut self) {
         self.zoom = 1.0;
         self.pan = egui::Vec2::ZERO;
@@ -180,9 +206,19 @@ impl CbzApp {
         self.zoom = (self.zoom * scaled).clamp(0.25, 5.0);
     }
 
+    fn is_fullscreen(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.viewport().fullscreen)
+            .unwrap_or(self.fullscreen_fallback)
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
+        self.fullscreen_fallback = fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+    }
+
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
-        self.is_fullscreen = !self.is_fullscreen;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+        let next = !self.is_fullscreen(ctx);
+        self.set_fullscreen(ctx, next);
     }
 
     /// Keeps a small sliding window of decoded pages in VRAM and pre-fetches upcoming ones.
@@ -327,8 +363,8 @@ impl CbzApp {
                 }
                 Action::ToggleAbout => self.show_about = true,
                 Action::Escape => {
-                    if self.is_fullscreen {
-                        self.toggle_fullscreen(ctx);
+                    if self.is_fullscreen(ctx) {
+                        self.set_fullscreen(ctx, false);
                     } else {
                         self.reset_view();
                     }
@@ -413,11 +449,15 @@ impl CbzApp {
                     self.sync_cache();
                 }
             });
-            self.draw_nav_arrows(ui, rect, true);
+            self.draw_nav_arrows(ui, rect, !self.show_about && !self.show_settings);
             return;
         }
 
-        let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::drag());
+        let sense = match self.settings.page_nav_mode {
+            PageNavMode::ClickZones => egui::Sense::click_and_drag(),
+            PageNavMode::ArrowButtons => egui::Sense::drag(),
+        };
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), sense);
 
         let ctrl_held = ui.input(|i| i.modifiers.ctrl);
         let can_pan = match self.settings.pan_mode {
@@ -426,6 +466,10 @@ impl CbzApp {
         };
         if response.dragged() && can_pan {
             self.pan += response.drag_delta();
+        }
+
+        if self.settings.page_nav_mode == PageNavMode::ClickZones {
+            self.handle_click_zones(ui, rect, &response, ctrl_held);
         }
 
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
@@ -494,12 +538,57 @@ impl CbzApp {
             }
         }
 
-        // Draw hover-only left/right navigation arrows on top of the canvas.
-        self.draw_nav_arrows(
-            ui,
-            rect,
-            !response.dragged() && !self.show_about && !self.show_settings,
-        );
+        // Draw hover-only left/right navigation arrows when Arrow Buttons mode is selected.
+        if self.settings.page_nav_mode == PageNavMode::ArrowButtons {
+            self.draw_nav_arrows(
+                ui,
+                rect,
+                !response.dragged() && !self.show_about && !self.show_settings,
+            );
+        }
+    }
+
+    fn handle_click_zones(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        response: &egui::Response,
+        ctrl_held: bool,
+    ) {
+        if self.total_pages <= 1
+            || self.show_about
+            || self.show_settings
+            || self.dragging_slider
+            || ctrl_held
+            || response.dragged()
+            || response.drag_stopped()
+        {
+            return;
+        }
+
+        // Left 35% and right 35% flip pages; middle 30% stays neutral.
+        let zone_w = rect.width() * 0.35;
+        let (can_left, can_right) = self.can_navigate_sides();
+
+        if response.hovered()
+            && let Some(pos) = response.hover_pos()
+        {
+            let in_left = can_left && pos.x <= rect.left() + zone_w;
+            let in_right = can_right && pos.x >= rect.right() - zone_w;
+            if in_left || in_right {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+
+        if response.clicked()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            if can_left && pos.x <= rect.left() + zone_w {
+                self.navigate_left();
+            } else if can_right && pos.x >= rect.right() - zone_w {
+                self.navigate_right();
+            }
+        }
     }
 
     fn draw_nav_arrows(&mut self, ui: &mut egui::Ui, rect: egui::Rect, allow_hover: bool) {
@@ -515,23 +604,13 @@ impl CbzApp {
         }
 
         let zone_w = 90.0_f32.min(rect.width() * 0.2);
-        let can_prev = self.current_page > 0;
-        let can_next = self.current_page + self.step_size() < self.total_pages;
-        let (can_left, can_right) = if self.rtl_mode {
-            (can_next, can_prev)
-        } else {
-            (can_prev, can_next)
-        };
+        let (can_left, can_right) = self.can_navigate_sides();
 
         // Left edge hover zone
         if can_left && pos.x <= rect.left() + zone_w {
             let center = egui::pos2(rect.left() + 36.0, rect.center().y);
             if draw_arrow_button(ui.ctx(), center, true, "nav_left_overlay") {
-                if self.rtl_mode {
-                    self.next_page();
-                } else {
-                    self.prev_page();
-                }
+                self.navigate_left();
             }
         }
 
@@ -539,11 +618,7 @@ impl CbzApp {
         if can_right && pos.x >= rect.right() - zone_w {
             let center = egui::pos2(rect.right() - 36.0, rect.center().y);
             if draw_arrow_button(ui.ctx(), center, false, "nav_right_overlay") {
-                if self.rtl_mode {
-                    self.prev_page();
-                } else {
-                    self.next_page();
-                }
+                self.navigate_right();
             }
         }
     }
@@ -585,6 +660,21 @@ impl CbzApp {
                                 &mut self.settings.pan_mode,
                                 PanMode::Drag,
                                 "Mouse Drag",
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("Page navigation:");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut self.settings.page_nav_mode,
+                                PageNavMode::ClickZones,
+                                "Click Zones",
+                            );
+                            ui.radio_value(
+                                &mut self.settings.page_nav_mode,
+                                PageNavMode::ArrowButtons,
+                                "Arrow Buttons",
                             );
                         });
                         ui.end_row();
@@ -640,7 +730,9 @@ impl CbzApp {
                     ui.strong(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 });
                 ui.add_space(4.0);
-                ui.label("A lightweight, native comic reader (CBZ / CBR / CB7) built with Rust and egui.");
+                ui.label(
+                    "A lightweight, native comic reader (CBZ / CBR / CB7) built with Rust and egui.",
+                );
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -659,7 +751,9 @@ impl CbzApp {
                     .spacing([20.0, 6.0])
                     .show(ui, |ui| {
                         let ctrl_pan = self.settings.pan_mode == PanMode::CtrlDrag;
-                        for (key, desc) in hotkeys::about_rows(ctrl_pan) {
+                        let click_zones =
+                            self.settings.page_nav_mode == PageNavMode::ClickZones;
+                        for (key, desc) in hotkeys::about_rows(ctrl_pan, click_zones) {
                             ui.monospace(key);
                             ui.label(desc);
                             ui.end_row();

@@ -60,7 +60,7 @@ pub const KEYBINDS: &[Keybind] = &[
     },
     Keybind {
         action: Action::ToggleHud,
-        keys: &[egui::Key::H, egui::Key::Tab],
+        keys: &[egui::Key::H],
         ctrl: false,
         description: "Show / Hide HUD",
     },
@@ -124,9 +124,7 @@ pub fn poll_actions(ctx: &egui::Context, rtl_mode: bool) -> Vec<Action> {
                 && kb.keys.iter().any(|&k| i.key_pressed(k))
                 && !actions.contains(&kb.action)
             {
-                {
-                    actions.push(kb.action);
-                }
+                actions.push(kb.action);
             }
         }
         actions
@@ -145,7 +143,7 @@ pub fn primary_label(action: Action) -> String {
 }
 
 /// Builds the complete hotkey reference list for the About dialog.
-pub fn about_rows(ctrl_pan: bool) -> Vec<(String, &'static str)> {
+pub fn about_rows(ctrl_pan: bool, click_zones: bool) -> Vec<(String, &'static str)> {
     let mut rows = vec![(
         "Left / Right".to_string(),
         "Previous / Next page (flips in RTL)",
@@ -161,6 +159,12 @@ pub fn about_rows(ctrl_pan: bool) -> Vec<(String, &'static str)> {
         rows.push((keys, kb.description));
     }
 
+    if click_zones {
+        rows.push((
+            "Click Left / Right".to_string(),
+            "Previous / Next page (flips in RTL)",
+        ));
+    }
     rows.push(("Ctrl + Scroll".to_string(), "Zoom in / out"));
     let pan_key = if ctrl_pan {
         "Ctrl + Mouse Drag"
