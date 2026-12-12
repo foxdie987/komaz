@@ -1,6 +1,6 @@
 use crate::hotkeys::{self, Action};
 use crate::loader::{PageLoader, WorkerEvent};
-use crate::state::{AppSettings, AppState, PageNavMode, PanMode};
+use crate::state::{AppSettings, AppState, PageNavMode, PanMode, ResumeMode};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -45,7 +45,7 @@ pub struct CbzApp {
 impl CbzApp {
     pub fn new(ctx: egui::Context, initial_file: Option<PathBuf>) -> Self {
         let state = AppState::load();
-        let auto_resume = state.settings.auto_resume;
+        let resume_mode = state.settings.resume_mode;
         let resume_target = state.last_file.map(|path| (path, state.last_page));
 
         let loader = PageLoader::spawn(ctx);
@@ -76,10 +76,10 @@ impl CbzApp {
         if let Some(path) = initial_file {
             app.open_file(path);
         } else if let Some((path, page)) = resume_target {
-            if auto_resume {
-                app.open_file_at(path, page);
-            } else {
-                app.resume_target = Some((path, page));
+            match resume_mode {
+                ResumeMode::Auto => app.open_file_at(path, page),
+                ResumeMode::Prompt => app.resume_target = Some((path, page)),
+                ResumeMode::Off => {}
             }
         }
         app
@@ -393,6 +393,7 @@ impl CbzApp {
                 );
 
                 if self.status_msg.is_none()
+                    && self.settings.resume_mode != ResumeMode::Off
                     && let Some((path, page)) = self.resume_target.clone()
                 {
                     let name = path
@@ -683,8 +684,20 @@ impl CbzApp {
                         ui.checkbox(&mut self.settings.always_show_slider, "Always show");
                         ui.end_row();
 
-                        ui.label("Startup:");
-                        ui.checkbox(&mut self.settings.auto_resume, "Auto-resume last comic");
+                        ui.label("Resume reading:");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut self.settings.resume_mode,
+                                ResumeMode::Prompt,
+                                "Ask on startup",
+                            );
+                            ui.radio_value(
+                                &mut self.settings.resume_mode,
+                                ResumeMode::Auto,
+                                "Auto-resume",
+                            );
+                            ui.radio_value(&mut self.settings.resume_mode, ResumeMode::Off, "Off");
+                        });
                         ui.end_row();
                     });
 
@@ -807,7 +820,9 @@ impl CbzApp {
     }
 
     fn save_state(&self) {
-        let (last_file, last_page) = if let Some(ref file) = self.current_file {
+        let (last_file, last_page) = if self.settings.resume_mode == ResumeMode::Off {
+            (None, 0)
+        } else if let Some(ref file) = self.current_file {
             (Some(file.clone()), self.current_page)
         } else if let Some((ref file, page)) = self.resume_target {
             (Some(file.clone()), page)
