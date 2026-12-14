@@ -365,6 +365,8 @@ impl CbzApp {
                 Action::Escape => {
                     if self.is_fullscreen(ctx) {
                         self.set_fullscreen(ctx, false);
+                    } else if let Some(id) = ctx.memory(|m| m.focused()) {
+                        ctx.memory_mut(|m| m.surrender_focus(id));
                     } else {
                         self.reset_view();
                     }
@@ -455,10 +457,16 @@ impl CbzApp {
         }
 
         let sense = match self.settings.page_nav_mode {
-            PageNavMode::ClickZones => egui::Sense::click_and_drag(),
-            PageNavMode::ArrowButtons => egui::Sense::drag(),
+            PageNavMode::ClickZones => egui::Sense::HOVER | egui::Sense::CLICK | egui::Sense::DRAG,
+            PageNavMode::ArrowButtons => egui::Sense::HOVER | egui::Sense::DRAG,
         };
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), sense);
+
+        if (response.clicked() || response.drag_started())
+            && let Some(id) = ui.ctx().memory(|m| m.focused())
+        {
+            ui.ctx().memory_mut(|m| m.surrender_focus(id));
+        }
 
         let ctrl_held = ui.input(|i| i.modifiers.ctrl);
         let can_pan = match self.settings.pan_mode {

@@ -98,6 +98,8 @@ pub const KEYBINDS: &[Keybind] = &[
 
 /// Polls all triggered actions for the current frame, including RTL-aware arrow keys.
 pub fn poll_actions(ctx: &egui::Context, rtl_mode: bool) -> Vec<Action> {
+    let has_widget_focus = ctx.memory(|m| m.focused().is_some());
+
     ctx.input(|i| {
         let mut actions = Vec::new();
 
@@ -120,10 +122,14 @@ pub fn poll_actions(ctx: &egui::Context, rtl_mode: bool) -> Vec<Action> {
         }
 
         for kb in KEYBINDS {
-            if i.modifiers.ctrl == kb.ctrl
-                && kb.keys.iter().any(|&k| i.key_pressed(k))
-                && !actions.contains(&kb.action)
-            {
+            let pressed = kb.keys.iter().any(|&k| {
+                if has_widget_focus && matches!(k, egui::Key::Space | egui::Key::Backspace) {
+                    return false;
+                }
+                i.key_pressed(k)
+            });
+
+            if i.modifiers.ctrl == kb.ctrl && pressed && !actions.contains(&kb.action) {
                 actions.push(kb.action);
             }
         }
