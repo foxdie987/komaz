@@ -68,6 +68,7 @@ cargo run --release -- /path/to/comic.cbz
 - `src/loader.rs` — Background worker thread and channel-based message passing for non-blocking archive loading and image decoding.
 - `src/hotkeys.rs` — Centralized keybind definitions, RTL-aware keyboard input polling, and formatted shortcut labels for the HUD and About dialog.
 - `src/archive.rs` — ZIP/CBZ archive reader, natural page sorting, and image decoding.
+- `src/state.rs` — manages portable persistence for Komaz's user preferences and reading progress using serde and serde_json.
 
 ## License
 
