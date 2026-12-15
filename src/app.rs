@@ -599,7 +599,10 @@ impl CbzApp {
             }
             SpreadMode::Double => {
                 let first = self.textures.get(&self.current_page).map(|c| &c.texture);
-                let second = self.textures.get(&(self.current_page + 1)).map(|c| &c.texture);
+                let second = self
+                    .textures
+                    .get(&(self.current_page + 1))
+                    .map(|c| &c.texture);
 
                 match (first, second) {
                     (Some(first_tex), Some(second_tex)) => {

@@ -80,9 +80,7 @@ impl PageLoader {
                 // Drain any commands that arrived while we were busy decoding.
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     if let WorkerCmd::LoadPage {
-                        generation,
-                        index,
-                        ..
+                        generation, index, ..
                     } = &cmd
                     {
                         // Replace any older queued request for the same page.

@@ -400,7 +400,7 @@ fn decode_and_downscale(
                 .resize(&rgb, &mut dst, &lanczos_no_alpha)
                 .map_err(|e| format!("Failed to resize page {}: {e}", index + 1))?;
             let mut out = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 4);
-            for px in dst.buffer().chunks_exact(3) {
+            for px in dst.buffer().as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             image::RgbaImage::from_raw(dst_w, dst_h, out)
@@ -408,7 +408,12 @@ fn decode_and_downscale(
         }
         other => {
             let src_rgba = other.into_rgba8();
-            let opaque = src_rgba.as_raw().chunks_exact(4).all(|px| px[3] == 255);
+            let opaque = src_rgba
+                .as_raw()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 255);
             let options = ResizeOptions::new()
                 .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
                 .use_alpha(!opaque);
