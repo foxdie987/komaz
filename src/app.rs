@@ -1,6 +1,6 @@
 use crate::archive::MAX_TEX_DIM;
 use crate::hotkeys::{self, Action};
-use crate::loader::{PageLoader, WorkerEvent};
+use crate::loader::{PageJob, PageLoader, WorkerEvent};
 use crate::state::{AppSettings, AppState, PageNavMode, PanMode, ResumeMode};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 /// (~4–6 MB each at 1080p–1440p instead of ~128 MB for raw 4000×6000 scans).
 const CACHE_BEHIND: usize = 2;
 const CACHE_AHEAD: usize = 4;
+const MAX_UPLOADS_PER_FRAME: usize = 2;
 
 const MIN_TARGET_H: u32 = 256;
 const REDECODE_TOLERANCE_PX: u32 = 32;
@@ -28,6 +29,12 @@ struct CachedPage {
     texture: egui::TextureHandle,
     target_h: u32,
     src_height: u32,
+}
+
+struct PendingUpload {
+    target_h: u32,
+    src_height: u32,
+    image: egui::ColorImage,
 }
 
 pub struct CbzApp {
@@ -50,7 +57,7 @@ pub struct CbzApp {
     fullscreen_fallback: bool,
     status_msg: Option<String>,
     textures: HashMap<usize, CachedPage>,
-    in_flight: HashMap<usize, u32>,
+    pending_uploads: HashMap<usize, PendingUpload>,
     page_errors: HashMap<usize, String>,
     pending_resume_page: Option<usize>,
     resume_target: Option<(PathBuf, usize)>,
