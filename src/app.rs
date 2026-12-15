@@ -92,7 +92,7 @@ impl CbzApp {
             fullscreen_fallback: false,
             status_msg: None,
             textures: HashMap::new(),
-            in_flight: HashMap::new(),
+            pending_uploads: HashMap::new(),
             page_errors: HashMap::new(),
         };
 
@@ -115,7 +115,7 @@ impl CbzApp {
     fn open_file_at(&mut self, path: PathBuf, start_page: usize) {
         self.generation = self.generation.wrapping_add(1);
         self.textures.clear();
-        self.in_flight.clear();
+        self.pending_uploads.clear();
         self.page_errors.clear();
         self.current_file = None;
         self.total_pages = 0;
@@ -284,19 +284,32 @@ impl CbzApp {
         self.set_fullscreen(ctx, next);
     }
 
-    /// Keeps a sliding window of display-resolution pages in VRAM and pre-fetches upcoming ones.
+    fn cache_bounds(&self) -> (usize, usize) {
+        let min_keep = self.current_page.saturating_sub(CACHE_BEHIND);
+        let max_keep = (self.current_page + CACHE_AHEAD).min(self.total_pages - 1);
+        (min_keep, max_keep)
+    }
+
+    fn desired_target_h(&self, index: usize) -> u32 {
+        if self.visible_pages().contains(&index) {
+            self.target_height_for_zoom(self.zoom)
+        } else {
+            self.target_height_for_zoom(1.0)
+        }
+    }
+
+    /// Keeps a sliding window of display-resolution pages in VRAM and replaces the worker queue.
     fn sync_cache(&mut self) {
         if self.total_pages == 0 {
             return;
         }
-        let min_keep = self.current_page.saturating_sub(CACHE_BEHIND);
-        let max_keep = (self.current_page + CACHE_AHEAD).min(self.total_pages - 1);
+        let (min_keep, max_keep) = self.cache_bounds();
 
         self.textures
             .retain(|&idx, _| idx >= min_keep && idx <= max_keep);
-        self.page_errors
+        self.pending_uploads
             .retain(|&idx, _| idx >= min_keep && idx <= max_keep);
-        self.in_flight
+        self.page_errors
             .retain(|&idx, _| idx >= min_keep && idx <= max_keep);
 
         let visible = self.visible_pages();
@@ -304,7 +317,7 @@ impl CbzApp {
         let prefetch_target_h = self.target_height_for_zoom(1.0);
         let view_settled = self.zoom_dirty_since.is_none();
 
-        // Request visible page(s) first, then upcoming and previous pages.
+        // Priority order: visible page(s) first, then upcoming, then previous pages.
         let mut priority = vec![self.current_page];
         for offset in 1..=CACHE_AHEAD {
             if self.current_page + offset < self.total_pages {
@@ -317,6 +330,7 @@ impl CbzApp {
             }
         }
 
+        let mut jobs = Vec::with_capacity(priority.len());
         for idx in priority {
             if self.page_errors.contains_key(&idx) {
                 continue;
@@ -328,18 +342,30 @@ impl CbzApp {
                 prefetch_target_h
             };
 
-            let should_request = match self.textures.get(&idx) {
+            let existing = self
+                .pending_uploads
+                .get(&idx)
+                .map(|p| (p.target_h, p.src_height))
+                .or_else(|| self.textures.get(&idx).map(|c| (c.target_h, c.src_height)));
+
+            let should_request = match existing {
                 // Uncached pages decode immediately (never held back by zoom settle).
                 None => true,
-                // Already-cached visible pages re-decode after zoom/resize settles.
-                Some(cached) => is_visible && view_settled && needs_redecode(cached, target_h),
+                // Already-decoded visible pages re-decode after zoom/resize settles.
+                Some((have_h, src_h)) => {
+                    is_visible && view_settled && needs_redecode_dims(have_h, src_h, target_h)
+                }
             };
 
-            if should_request && self.in_flight.get(&idx).copied() != Some(target_h) {
-                self.in_flight.insert(idx, target_h);
-                self.loader.request_page(self.generation, idx, target_h);
+            if should_request {
+                jobs.push(PageJob {
+                    index: idx,
+                    target_h,
+                });
             }
         }
+
+        self.loader.set_jobs(self.generation, jobs);
     }
 
     fn handle_worker_events(&mut self, ctx: &egui::Context) {
@@ -384,30 +410,30 @@ impl CbzApp {
                     image,
                     ..
                 } => {
-                    if self.in_flight.get(&index).copied() == Some(target_h) {
-                        self.in_flight.remove(&index);
-                    }
                     self.page_errors.remove(&index);
 
-                    if self.total_pages > 0 {
-                        let min_keep = self.current_page.saturating_sub(CACHE_BEHIND);
-                        let max_keep = (self.current_page + CACHE_AHEAD).min(self.total_pages - 1);
-                        if index < min_keep || index > max_keep {
-                            continue;
-                        }
+                    if self.total_pages == 0 {
+                        continue;
+                    }
+                    let (min_keep, max_keep) = self.cache_bounds();
+                    if index < min_keep || index > max_keep {
+                        continue;
                     }
 
-                    let texture = ctx.load_texture(
-                        format!("page_{}_{index}", self.generation),
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    self.textures.insert(
+                    // Ignore stale arrivals if we already have an equal or closer resolution.
+                    let desired_h = self.desired_target_h(index);
+                    if let Some(existing) = self.textures.get(&index)
+                        && existing.target_h.abs_diff(desired_h) <= target_h.abs_diff(desired_h)
+                    {
+                        continue;
+                    }
+
+                    self.pending_uploads.insert(
                         index,
-                        CachedPage {
-                            texture,
+                        PendingUpload {
                             target_h,
                             src_height: src_size[1],
+                            image,
                         },
                     );
                 }
@@ -416,11 +442,77 @@ impl CbzApp {
                     self.status_msg = Some(message);
                 }
                 WorkerEvent::PageError { index, message, .. } => {
-                    self.in_flight.remove(&index);
-                    self.page_errors.insert(index, message);
+                    if self.total_pages > 0 {
+                        let (min_keep, max_keep) = self.cache_bounds();
+                        if index >= min_keep && index <= max_keep {
+                            self.page_errors.insert(index, message);
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// Uploads up to `MAX_UPLOADS_PER_FRAME` decoded pages to the GPU, visible pages first.
+    fn upload_pending_textures(&mut self, ctx: &egui::Context) {
+        if self.pending_uploads.is_empty() || self.total_pages == 0 {
+            return;
+        }
+
+        let visible = self.visible_pages();
+        let mut uploaded = 0;
+
+        for idx in visible {
+            if uploaded >= MAX_UPLOADS_PER_FRAME {
+                break;
+            }
+            if let Some(pending) = self.pending_uploads.remove(&idx) {
+                self.upload_one_texture(ctx, idx, pending);
+                uploaded += 1;
+            }
+        }
+
+        while uploaded < MAX_UPLOADS_PER_FRAME && !self.pending_uploads.is_empty() {
+            let next_idx = self
+                .pending_uploads
+                .keys()
+                .copied()
+                .min_by_key(|&idx| {
+                    if idx >= self.current_page {
+                        (idx - self.current_page) * 2
+                    } else {
+                        (self.current_page - idx) * 2 + 1
+                    }
+                });
+
+            let Some(idx) = next_idx else {
+                break;
+            };
+            if let Some(pending) = self.pending_uploads.remove(&idx) {
+                self.upload_one_texture(ctx, idx, pending);
+                uploaded += 1;
+            }
+        }
+
+        if !self.pending_uploads.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn upload_one_texture(&mut self, ctx: &egui::Context, index: usize, pending: PendingUpload) {
+        let texture = ctx.load_texture(
+            format!("page_{}_{index}", self.generation),
+            pending.image,
+            egui::TextureOptions::LINEAR,
+        );
+        self.textures.insert(
+            index,
+            CachedPage {
+                texture,
+                target_h: pending.target_h,
+                src_height: pending.src_height,
+            },
+        );
     }
 
     fn handle_input(&mut self, ctx: &egui::Context) {
@@ -963,9 +1055,10 @@ impl eframe::App for CbzApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let viewport_rect = ui.max_rect();
-        self.update_viewport_and_settle(&ctx, viewport_rect);
         self.handle_worker_events(&ctx);
+        self.update_viewport_and_settle(&ctx, viewport_rect);
         self.handle_input(&ctx);
+        self.upload_pending_textures(&ctx);
 
         let dock_slider = self.show_hud && self.settings.always_show_slider && self.total_pages > 0;
 
@@ -1239,9 +1332,9 @@ fn is_supported_archive(path: &std::path::Path) -> bool {
         })
 }
 
-fn needs_redecode(cached: &CachedPage, desired_h: u32) -> bool {
-    let max_h = cached.src_height.min(MAX_TEX_DIM);
-    let effective_cached = cached.target_h.min(max_h);
+fn needs_redecode_dims(cached_h: u32, src_height: u32, desired_h: u32) -> bool {
+    let max_h = src_height.min(MAX_TEX_DIM);
+    let effective_cached = cached_h.min(max_h);
     let effective_desired = desired_h.min(max_h);
     effective_cached.abs_diff(effective_desired) > REDECODE_TOLERANCE_PX
 }
