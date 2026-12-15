@@ -1,12 +1,20 @@
 use crate::archive::{ComicArchive, ComicInfo};
+use fast_image_resize::Resizer;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 enum WorkerCmd {
-    Open { generation: u64, path: PathBuf },
-    LoadPage { generation: u64, index: usize },
+    Open {
+        generation: u64,
+        path: PathBuf,
+    },
+    LoadPage {
+        generation: u64,
+        index: usize,
+        target_h: u32,
+    },
 }
 
 pub enum WorkerEvent {
@@ -19,6 +27,8 @@ pub enum WorkerEvent {
     PageReady {
         generation: u64,
         index: usize,
+        target_h: u32,
+        src_size: [u32; 2],
         image: egui::ColorImage,
     },
     OpenError {
@@ -57,6 +67,7 @@ impl PageLoader {
             let mut archive: Option<ComicArchive> = None;
             let mut current_gen: u64 = 0;
             let mut pending: VecDeque<WorkerCmd> = VecDeque::new();
+            let mut resizer = Resizer::new();
 
             loop {
                 if pending.is_empty() {
@@ -68,6 +79,24 @@ impl PageLoader {
 
                 // Drain any commands that arrived while we were busy decoding.
                 while let Ok(cmd) = cmd_rx.try_recv() {
+                    if let WorkerCmd::LoadPage {
+                        generation,
+                        index,
+                        ..
+                    } = &cmd
+                    {
+                        // Replace any older queued request for the same page.
+                        pending.retain(|existing| {
+                            !matches!(
+                                existing,
+                                WorkerCmd::LoadPage {
+                                    generation: g,
+                                    index: i,
+                                    ..
+                                } if g == generation && i == index
+                            )
+                        });
+                    }
                     pending.push_back(cmd);
                 }
 
@@ -107,21 +136,30 @@ impl PageLoader {
                             }
                         }
                     }
-                    WorkerCmd::LoadPage { generation, index } => {
+                    WorkerCmd::LoadPage {
+                        generation,
+                        index,
+                        target_h,
+                    } => {
                         if generation != current_gen {
                             continue;
                         }
                         if let Some(cbz) = archive.as_mut() {
-                            match cbz.load_page(index) {
-                                Ok(rgba) => {
-                                    let size = [rgba.width() as usize, rgba.height() as usize];
+                            match cbz.load_page(index, target_h, &mut resizer) {
+                                Ok(decoded) => {
+                                    let size = [
+                                        decoded.image.width() as usize,
+                                        decoded.image.height() as usize,
+                                    ];
                                     let image = egui::ColorImage::from_rgba_unmultiplied(
                                         size,
-                                        rgba.as_raw(),
+                                        decoded.image.as_raw(),
                                     );
                                     let _ = event_tx.send(WorkerEvent::PageReady {
                                         generation,
                                         index,
+                                        target_h,
+                                        src_size: [decoded.src_width, decoded.src_height],
                                         image,
                                     });
                                 }
@@ -149,8 +187,12 @@ impl PageLoader {
         let _ = self.cmd_tx.send(WorkerCmd::Open { generation, path });
     }
 
-    pub fn request_page(&self, generation: u64, index: usize) {
-        let _ = self.cmd_tx.send(WorkerCmd::LoadPage { generation, index });
+    pub fn request_page(&self, generation: u64, index: usize, target_h: u32) {
+        let _ = self.cmd_tx.send(WorkerCmd::LoadPage {
+            generation,
+            index,
+            target_h,
+        });
     }
 
     pub fn poll_events(&self) -> Vec<WorkerEvent> {

@@ -1,14 +1,20 @@
+use crate::archive::MAX_TEX_DIM;
 use crate::hotkeys::{self, Action};
 use crate::loader::{PageLoader, WorkerEvent};
 use crate::state::{AppSettings, AppState, PageNavMode, PanMode, ResumeMode};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// Sliding VRAM cache window around `current_page`: keeps up to
-/// `CACHE_BEHIND + 1 + CACHE_AHEAD` textures resident (7 pages by default;
-/// ~168 MB VRAM for 2000x3000 RGBA scans, plus ~33% overhead for mipmaps).
+/// `CACHE_BEHIND + 1 + CACHE_AHEAD` display-resolution textures resident
+/// (~4–6 MB each at 1080p–1440p instead of ~128 MB for raw 4000×6000 scans).
 const CACHE_BEHIND: usize = 2;
 const CACHE_AHEAD: usize = 4;
+
+const MIN_TARGET_H: u32 = 256;
+const REDECODE_TOLERANCE_PX: u32 = 32;
+const ZOOM_SETTLE: Duration = Duration::from_millis(150);
 
 const GITHUB_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
@@ -16,6 +22,12 @@ const GITHUB_URL: &str = env!("CARGO_PKG_REPOSITORY");
 enum SpreadMode {
     Single,
     Double,
+}
+
+struct CachedPage {
+    texture: egui::TextureHandle,
+    target_h: u32,
+    src_height: u32,
 }
 
 pub struct CbzApp {
@@ -33,10 +45,12 @@ pub struct CbzApp {
     dragging_slider: bool,
     zoom: f32,
     pan: egui::Vec2,
+    viewport_height_px: u32,
+    zoom_dirty_since: Option<Instant>,
     fullscreen_fallback: bool,
     status_msg: Option<String>,
-    textures: HashMap<usize, egui::TextureHandle>,
-    in_flight: HashSet<usize>,
+    textures: HashMap<usize, CachedPage>,
+    in_flight: HashMap<usize, u32>,
     page_errors: HashMap<usize, String>,
     pending_resume_page: Option<usize>,
     resume_target: Option<(PathBuf, usize)>,
@@ -66,10 +80,12 @@ impl CbzApp {
             show_about: false,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
+            viewport_height_px: 1080,
+            zoom_dirty_since: None,
             fullscreen_fallback: false,
             status_msg: None,
             textures: HashMap::new(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             page_errors: HashMap::new(),
         };
 
@@ -97,6 +113,9 @@ impl CbzApp {
         self.current_file = None;
         self.total_pages = 0;
         self.current_page = 0;
+        self.zoom = 1.0;
+        self.pan = egui::Vec2::ZERO;
+        self.zoom_dirty_since = None;
         self.pending_resume_page = Some(start_page);
         self.status_msg = Some(format!("Loading {}...", path.display()));
         self.loader.open(self.generation, path);
@@ -196,14 +215,51 @@ impl CbzApp {
         }
     }
 
+    fn mark_view_dirty(&mut self) {
+        if self.total_pages > 0 {
+            self.zoom_dirty_since = Some(Instant::now());
+        }
+    }
+
+    fn target_height_for_zoom(&self, zoom: f32) -> u32 {
+        let h = (self.viewport_height_px as f32 * zoom).round() as u32;
+        h.clamp(MIN_TARGET_H, MAX_TEX_DIM)
+    }
+
+    fn update_viewport_and_settle(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect) {
+        let px_h = (viewport_rect.height() * ctx.pixels_per_point()).round() as u32;
+        if px_h >= MIN_TARGET_H && px_h.abs_diff(self.viewport_height_px) > REDECODE_TOLERANCE_PX {
+            self.viewport_height_px = px_h;
+            self.mark_view_dirty();
+        }
+
+        if let Some(since) = self.zoom_dirty_since {
+            let elapsed = since.elapsed();
+            if elapsed >= ZOOM_SETTLE {
+                self.zoom_dirty_since = None;
+                self.sync_cache();
+            } else {
+                ctx.request_repaint_after(ZOOM_SETTLE - elapsed);
+            }
+        }
+    }
+
     fn reset_view(&mut self) {
+        let zoom_changed = (self.zoom - 1.0).abs() > f32::EPSILON;
         self.zoom = 1.0;
         self.pan = egui::Vec2::ZERO;
+        if zoom_changed {
+            self.mark_view_dirty();
+        }
     }
 
     fn apply_zoom(&mut self, zoom_delta: f32) {
         let scaled = zoom_delta.powf(self.settings.zoom_sensitivity);
-        self.zoom = (self.zoom * scaled).clamp(0.25, 5.0);
+        let next = (self.zoom * scaled).clamp(0.25, 5.0);
+        if (next - self.zoom).abs() > f32::EPSILON {
+            self.zoom = next;
+            self.mark_view_dirty();
+        }
     }
 
     fn is_fullscreen(&self, ctx: &egui::Context) -> bool {
@@ -221,7 +277,7 @@ impl CbzApp {
         self.set_fullscreen(ctx, next);
     }
 
-    /// Keeps a small sliding window of decoded pages in VRAM and pre-fetches upcoming ones.
+    /// Keeps a sliding window of display-resolution pages in VRAM and pre-fetches upcoming ones.
     fn sync_cache(&mut self) {
         if self.total_pages == 0 {
             return;
@@ -233,6 +289,13 @@ impl CbzApp {
             .retain(|&idx, _| idx >= min_keep && idx <= max_keep);
         self.page_errors
             .retain(|&idx, _| idx >= min_keep && idx <= max_keep);
+        self.in_flight
+            .retain(|&idx, _| idx >= min_keep && idx <= max_keep);
+
+        let visible = self.visible_pages();
+        let visible_target_h = self.target_height_for_zoom(self.zoom);
+        let prefetch_target_h = self.target_height_for_zoom(1.0);
+        let view_settled = self.zoom_dirty_since.is_none();
 
         // Request visible page(s) first, then upcoming and previous pages.
         let mut priority = vec![self.current_page];
@@ -248,11 +311,26 @@ impl CbzApp {
         }
 
         for idx in priority {
-            if !self.textures.contains_key(&idx)
-                && !self.page_errors.contains_key(&idx)
-                && self.in_flight.insert(idx)
-            {
-                self.loader.request_page(self.generation, idx);
+            if self.page_errors.contains_key(&idx) {
+                continue;
+            }
+            let is_visible = visible.contains(&idx);
+            let target_h = if is_visible {
+                visible_target_h
+            } else {
+                prefetch_target_h
+            };
+
+            let should_request = match self.textures.get(&idx) {
+                // Uncached pages decode immediately (never held back by zoom settle).
+                None => true,
+                // Already-cached visible pages re-decode after zoom/resize settles.
+                Some(cached) => is_visible && view_settled && needs_redecode(cached, target_h),
+            };
+
+            if should_request && self.in_flight.get(&idx).copied() != Some(target_h) {
+                self.in_flight.insert(idx, target_h);
+                self.loader.request_page(self.generation, idx, target_h);
             }
         }
     }
@@ -292,16 +370,39 @@ impl CbzApp {
                     self.status_msg = None;
                     self.sync_cache();
                 }
-                WorkerEvent::PageReady { index, image, .. } => {
-                    self.in_flight.remove(&index);
+                WorkerEvent::PageReady {
+                    index,
+                    target_h,
+                    src_size,
+                    image,
+                    ..
+                } => {
+                    if self.in_flight.get(&index).copied() == Some(target_h) {
+                        self.in_flight.remove(&index);
+                    }
                     self.page_errors.remove(&index);
-                    let tex = ctx.load_texture(
+
+                    if self.total_pages > 0 {
+                        let min_keep = self.current_page.saturating_sub(CACHE_BEHIND);
+                        let max_keep = (self.current_page + CACHE_AHEAD).min(self.total_pages - 1);
+                        if index < min_keep || index > max_keep {
+                            continue;
+                        }
+                    }
+
+                    let texture = ctx.load_texture(
                         format!("page_{}_{index}", self.generation),
                         image,
-                        egui::TextureOptions::LINEAR
-                            .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+                        egui::TextureOptions::LINEAR,
                     );
-                    self.textures.insert(index, tex);
+                    self.textures.insert(
+                        index,
+                        CachedPage {
+                            texture,
+                            target_h,
+                            src_height: src_size[1],
+                        },
+                    );
                 }
                 WorkerEvent::OpenError { message, .. } => {
                     self.pending_resume_page = None;
@@ -486,7 +587,8 @@ impl CbzApp {
 
         match self.spread_mode {
             SpreadMode::Single => {
-                if let Some(tex) = self.textures.get(&self.current_page) {
+                if let Some(cached) = self.textures.get(&self.current_page) {
+                    let tex = &cached.texture;
                     let img_size = fit_size(tex.size_vec2(), rect.size()) * self.zoom;
                     self.pan = clamp_pan(self.pan, img_size, rect.size());
                     let img_rect = egui::Rect::from_center_size(rect.center() + self.pan, img_size);
@@ -496,8 +598,8 @@ impl CbzApp {
                 }
             }
             SpreadMode::Double => {
-                let first = self.textures.get(&self.current_page);
-                let second = self.textures.get(&(self.current_page + 1));
+                let first = self.textures.get(&self.current_page).map(|c| &c.texture);
+                let second = self.textures.get(&(self.current_page + 1)).map(|c| &c.texture);
 
                 match (first, second) {
                     (Some(first_tex), Some(second_tex)) => {
@@ -851,6 +953,7 @@ impl eframe::App for CbzApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let viewport_rect = ui.max_rect();
+        self.update_viewport_and_settle(&ctx, viewport_rect);
         self.handle_worker_events(&ctx);
         self.handle_input(&ctx);
 
@@ -1124,4 +1227,11 @@ fn is_supported_archive(path: &std::path::Path) -> bool {
                 "cbz" | "zip" | "cb7" | "7z" | "cbr" | "rar"
             )
         })
+}
+
+fn needs_redecode(cached: &CachedPage, desired_h: u32) -> bool {
+    let max_h = cached.src_height.min(MAX_TEX_DIM);
+    let effective_cached = cached.target_h.min(max_h);
+    let effective_desired = desired_h.min(max_h);
+    effective_cached.abs_diff(effective_desired) > REDECODE_TOLERANCE_PX
 }

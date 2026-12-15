@@ -4,6 +4,21 @@ A fast, lightweight, native comic and manga reader for `CBZ`, `CBR`, `CB7`, `ZIP
 
 Komaz is designed for distraction-free reading with asynchronous page decoding, a sliding-window texture cache for smooth page turns, and full support for double-page spreads and right-to-left (RTL) manga layouts.
 
+## Scope
+
+Komaz is built around a simple goal: **open a comic archive, render it fast, and stay out of your way.**
+
+- **Lightweight & Native**: Built with Rust and `egui` for a small footprint, instant startup, and smooth page turns—no Electron or web runtime overhead.
+- **Portable & Clean**: Runs as a single executable with in-memory decompression and portable settings stored beside the binary. No installer, no temp-folder extraction, and no leftover AppData clutter.
+- **Reader First**: Your file manager already organizes your folders. Komaz focuses purely on the reading experience.
+
+To keep the app fast, lean, and maintainable, the following are **intentional non-goals**:
+
+- Built-in library managers, databases, or bookshelves
+- Online readers, source scrapers, or downloaders
+- Accounts, cloud sync, or telemetry
+- Archive editors, metadata writers, or plugin systems
+
 ## Features
 
 - **Wide Archive & Image Support**: Opens `.cbz`, `.cbr`, `.cb7`, `.7z`, `.zip`, and `.rar` archives containing `JPG`, `JPEG`, `PNG`, `WebP`, `GIF`, or `BMP` images. Automatically ignores `__MACOSX/` entries and sorts pages using natural ordering (`natord`).

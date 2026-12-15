@@ -1,6 +1,6 @@
 [package]
 name = "komaz"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/foxdie987/komaz"
@@ -15,6 +15,7 @@ egui = "0.37"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # Only enable common comic image formats to keep compile times and binary size small.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+fast_image_resize = { version = "6", features = ["image"] }
 natord = "1.0"
 rfd = "0.17"
 sevenz-rust2 = "0.25"
@@ -22,6 +23,27 @@ unrar = "0.5"
 quick-xml = "0.37"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.sevenz-rust2]
+opt-level = 3
+
+[profile.dev.package.lzma-rust2]
+opt-level = 3
 
 [profile.release]
 lto = true
