@@ -7,6 +7,7 @@ use sevenz_rust2::{ArchiveReader as SevenZReader, Password};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use zip::ZipArchive;
 
 const MAX_PREALLOC_BYTES: u64 = 64 * 1024 * 1024;
@@ -49,14 +50,14 @@ enum ArchiveFormat {
 
 enum ArchiveBackend {
     Zip {
-        archive: ZipArchive<BufReader<File>>,
+        archive: Box<Mutex<ZipArchive<BufReader<File>>>>,
         zip_indices: Vec<usize>,
     },
     SevenZCached {
-        pages: Vec<Vec<u8>>,
+        pages: Vec<Arc<Vec<u8>>>,
     },
     SevenZStream {
-        reader: Box<SevenZReader<BufReader<File>>>,
+        reader: Box<Mutex<SevenZReader<BufReader<File>>>>,
         names: Vec<String>,
     },
     Rar {
@@ -123,7 +124,7 @@ impl ComicArchive {
 
         Ok(Self {
             backend: ArchiveBackend::Zip {
-                archive,
+                archive: Box::new(Mutex::new(archive)),
                 zip_indices,
             },
             comic_info,
@@ -183,7 +184,10 @@ impl ComicArchive {
                 .map_err(|e| format!("Failed to decompress 7Z/CB7 archive: {e}"))?;
 
             raw_pages.sort_by(|a, b| natord::compare(&a.0, &b.0));
-            let pages = raw_pages.into_iter().map(|(_, bytes)| bytes).collect();
+            let pages = raw_pages
+                .into_iter()
+                .map(|(_, bytes)| Arc::new(bytes))
+                .collect();
 
             return Ok(Self {
                 backend: ArchiveBackend::SevenZCached { pages },
@@ -219,7 +223,7 @@ impl ComicArchive {
 
         Ok(Self {
             backend: ArchiveBackend::SevenZStream {
-                reader: Box::new(reader),
+                reader: Box::new(Mutex::new(reader)),
                 names,
             },
             comic_info,
@@ -286,20 +290,13 @@ impl ComicArchive {
         self.comic_info.as_ref()
     }
 
-    pub fn load_page(
-        &mut self,
-        index: usize,
-        target_h: u32,
-        resizer: &mut Resizer,
-    ) -> Result<DecodedPage, String> {
-        if let ArchiveBackend::SevenZCached { pages } = &self.backend {
-            let bytes = pages
+    /// Reads raw compressed image bytes for `index`. Safe to call concurrently from worker threads.
+    pub fn read_page_bytes(&self, index: usize) -> Result<Arc<Vec<u8>>, String> {
+        match &self.backend {
+            ArchiveBackend::SevenZCached { pages } => pages
                 .get(index)
-                .ok_or_else(|| format!("Page index {index} out of bounds"))?;
-            return decode_and_downscale(bytes, index, target_h, resizer);
-        }
-
-        let bytes = match &mut self.backend {
+                .cloned()
+                .ok_or_else(|| format!("Page index {index} out of bounds")),
             ArchiveBackend::Zip {
                 archive,
                 zip_indices,
@@ -307,7 +304,8 @@ impl ComicArchive {
                 let &zip_index = zip_indices
                     .get(index)
                     .ok_or_else(|| format!("Page index {index} out of bounds"))?;
-                let mut entry = archive
+                let mut guard = archive.lock().unwrap_or_else(|e| e.into_inner());
+                let mut entry = guard
                     .by_index(zip_index)
                     .map_err(|e| format!("Failed to read page {}: {e}", index + 1))?;
                 let capacity = entry.size().min(MAX_PREALLOC_BYTES) as usize;
@@ -315,26 +313,25 @@ impl ComicArchive {
                 entry
                     .read_to_end(&mut buf)
                     .map_err(|e| format!("Failed to decompress page {}: {e}", index + 1))?;
-                buf
+                Ok(Arc::new(buf))
             }
             ArchiveBackend::SevenZStream { reader, names } => {
                 let name = names
                     .get(index)
                     .ok_or_else(|| format!("Page index {index} out of bounds"))?;
-                reader
+                let mut guard = reader.lock().unwrap_or_else(|e| e.into_inner());
+                let bytes = guard
                     .read_file(name)
-                    .map_err(|e| format!("Failed to decompress '{name}': {e}"))?
+                    .map_err(|e| format!("Failed to decompress '{name}': {e}"))?;
+                Ok(Arc::new(bytes))
             }
             ArchiveBackend::Rar { path, names } => {
                 let target = names
                     .get(index)
                     .ok_or_else(|| format!("Page index {index} out of bounds"))?;
-                read_rar_entry(path, target)?
+                read_rar_entry(path, target).map(Arc::new)
             }
-            ArchiveBackend::SevenZCached { .. } => unreachable!(),
-        };
-
-        decode_and_downscale(&bytes, index, target_h, resizer)
+        }
     }
 }
 
@@ -358,7 +355,7 @@ fn target_dims(src_w: u32, src_h: u32, target_h: u32) -> (u32, u32) {
     (tw, th)
 }
 
-fn decode_and_downscale(
+pub fn decode_and_downscale(
     bytes: &[u8],
     index: usize,
     target_h: u32,
