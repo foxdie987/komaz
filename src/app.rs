@@ -473,17 +473,13 @@ impl CbzApp {
         }
 
         while uploaded < MAX_UPLOADS_PER_FRAME && !self.pending_uploads.is_empty() {
-            let next_idx = self
-                .pending_uploads
-                .keys()
-                .copied()
-                .min_by_key(|&idx| {
-                    if idx >= self.current_page {
-                        (idx - self.current_page) * 2
-                    } else {
-                        (self.current_page - idx) * 2 + 1
-                    }
-                });
+            let next_idx = self.pending_uploads.keys().copied().min_by_key(|&idx| {
+                if idx >= self.current_page {
+                    (idx - self.current_page) * 2
+                } else {
+                    (self.current_page - idx) * 2 + 1
+                }
+            });
 
             let Some(idx) = next_idx else {
                 break;
