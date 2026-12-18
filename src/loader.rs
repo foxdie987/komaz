@@ -151,6 +151,9 @@ impl PageLoader {
                         let (mutex, cv) = &*shared;
                         let mut st = lock_state(mutex);
                         if !st.running || st.generation != generation {
+                            if let Ok(opened) = result {
+                                opened.cancel();
+                            }
                             false
                         } else {
                             match result {
@@ -219,8 +222,9 @@ impl PageLoader {
                             return None;
                         }
 
-                        let bytes = match archive.read_page_bytes(job.index) {
-                            Ok(bytes) => bytes,
+                        let bytes = match archive.read_page_bytes(job.index, &check_stale) {
+                            Ok(Some(bytes)) => bytes,
+                            Ok(None) => return None,
                             Err(message) => {
                                 return Some(WorkerEvent::PageError {
                                     generation,
@@ -321,22 +325,25 @@ impl PageLoader {
     }
 
     pub fn open(&self, generation: u64, path: PathBuf) {
-        {
+        let old_archive = {
             let mut st = lock_state(&self.shared.0);
             st.generation = generation;
-            st.archive = None;
             st.jobs.clear();
             st.wanted.clear();
             st.inflight.clear();
             st.sent.clear();
+            st.archive.take()
+        };
+        if let Some(old) = old_archive {
+            old.cancel();
         }
         let _ = self.open_tx.send((generation, path));
     }
 
     /// Replaces the entire pending decode queue with `desired` in priority order.
-    pub fn set_jobs(&self, generation: u64, desired: Vec<PageJob>) {
+    pub fn set_jobs(&self, generation: u64, focus: usize, desired: Vec<PageJob>) {
         let (mutex, cv) = &*self.shared;
-        let wake = {
+        let (wake, archive) = {
             let mut st = lock_state(mutex);
             if st.generation != generation {
                 return;
@@ -350,8 +357,12 @@ impl PageLoader {
                     st.jobs.push_back(job);
                 }
             }
-            st.jobs.len().min(st.workers)
+            (st.jobs.len().min(st.workers), st.archive.clone())
         };
+        if let Some(archive) = archive {
+            archive.set_focus(focus);
+            archive.wake_waiters();
+        }
         for _ in 0..wake {
             cv.notify_one();
         }
@@ -392,14 +403,17 @@ impl PageLoader {
 impl Drop for PageLoader {
     fn drop(&mut self) {
         let (mutex, cv) = &*self.shared;
-        {
+        let old_archive = {
             let mut st = lock_state(mutex);
             st.running = false;
-            st.archive = None;
             st.jobs.clear();
             st.wanted.clear();
             st.inflight.clear();
             st.sent.clear();
+            st.archive.take()
+        };
+        if let Some(old) = old_archive {
+            old.cancel();
         }
         cv.notify_all();
     }

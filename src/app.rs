@@ -365,7 +365,8 @@ impl CbzApp {
             }
         }
 
-        self.loader.set_jobs(self.generation, jobs);
+        self.loader
+            .set_jobs(self.generation, self.current_page, jobs);
     }
 
     fn handle_worker_events(&mut self, ctx: &egui::Context) {

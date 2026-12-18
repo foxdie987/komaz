@@ -104,9 +104,7 @@ impl RawByteCache {
                 .keys()
                 .copied()
                 .filter(|&k| {
-                    k != just_inserted
-                        && k != focus
-                        && pinned.is_none_or(|p| !p.contains_key(&k))
+                    k != just_inserted && k != focus && pinned.is_none_or(|p| !p.contains_key(&k))
                 })
                 .max_by_key(|&k| k.abs_diff(focus));
             let Some(victim) = victim else {
@@ -263,15 +261,13 @@ impl StreamShared {
             let lookahead_hi =
                 (st.focus + STREAM_READAHEAD_PAGES).min(self.page_count.saturating_sub(1));
             let any_lookahead_ahead = st.started
-                && (st.focus..=lookahead_hi)
-                    .any(|i| !st.cache.contains(i) && !seen_this_pass[i]);
+                && (st.focus..=lookahead_hi).any(|i| !st.cache.contains(i) && !seen_this_pass[i]);
 
             if any_waiter_ahead || any_lookahead_ahead {
                 if let Some(p) = page_idx
                     && !st.cache.contains(p)
                     && (st.waiters.contains_key(&p)
-                        || (p >= st.focus.saturating_sub(STREAM_KEEP_BEHIND)
-                            && p <= lookahead_hi))
+                        || (p >= st.focus.saturating_sub(STREAM_KEEP_BEHIND) && p <= lookahead_hi))
                 {
                     return StreamAction::Read(p);
                 }
@@ -360,7 +356,10 @@ impl StreamShared {
                 return Err(err);
             }
             if st.full_passes.wrapping_sub(start_full_passes) >= 2 {
-                return Err(format!("Page {} was not found in archive stream", index + 1));
+                return Err(format!(
+                    "Page {} was not found in archive stream",
+                    index + 1
+                ));
             }
             st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
@@ -562,7 +561,10 @@ impl ComicArchive {
             Some((name, 0)) => {
                 let mut reader =
                     SevenZReader::from_archive(parsed.clone(), buf_reader, Password::empty());
-                reader.read_file(&name).ok().and_then(|b| parse_comic_info(&b))
+                reader
+                    .read_file(&name)
+                    .ok()
+                    .and_then(|b| parse_comic_info(&b))
             }
             _ => None,
         };
