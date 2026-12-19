@@ -996,9 +996,21 @@ impl CbzApp {
 
                         ui.label("EPUB theme:");
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut self.settings.epub_theme, ReaderTheme::Dark, "Dark");
-                            ui.radio_value(&mut self.settings.epub_theme, ReaderTheme::Sepia, "Sepia");
-                            ui.radio_value(&mut self.settings.epub_theme, ReaderTheme::Light, "Light");
+                            ui.radio_value(
+                                &mut self.settings.epub_theme,
+                                ReaderTheme::Dark,
+                                "Dark",
+                            );
+                            ui.radio_value(
+                                &mut self.settings.epub_theme,
+                                ReaderTheme::Sepia,
+                                "Sepia",
+                            );
+                            ui.radio_value(
+                                &mut self.settings.epub_theme,
+                                ReaderTheme::Light,
+                                "Light",
+                            );
                         });
                         ui.end_row();
 
@@ -1342,7 +1354,8 @@ impl CbzApp {
                                 if let Some(Some(tex)) = self.epub_textures.get(path) {
                                     let sz = tex.size_vec2();
                                     if sz.x > 0.0 && sz.y > 0.0 {
-                                        let max_h = (ui.ctx().content_rect().height() * 0.85).max(300.0);
+                                        let max_h =
+                                            (ui.ctx().content_rect().height() * 0.85).max(300.0);
                                         let scale = (col_w / sz.x).min(max_h / sz.y).min(1.0);
                                         let draw_sz = sz * scale;
                                         ui.vertical_centered(|ui| {
@@ -1420,12 +1433,20 @@ impl eframe::App for CbzApp {
 
                         ui.separator();
 
-                        if ui.button("A-").on_hover_text("Decrease font size").clicked() {
+                        if ui
+                            .button("A-")
+                            .on_hover_text("Decrease font size")
+                            .clicked()
+                        {
                             self.settings.epub_font_size =
                                 (self.settings.epub_font_size - 1.0).clamp(12.0, 36.0);
                         }
                         ui.label(format!("{}pt", self.settings.epub_font_size.round() as u32));
-                        if ui.button("A+").on_hover_text("Increase font size").clicked() {
+                        if ui
+                            .button("A+")
+                            .on_hover_text("Increase font size")
+                            .clicked()
+                        {
                             self.settings.epub_font_size =
                                 (self.settings.epub_font_size + 1.0).clamp(12.0, 36.0);
                         }
@@ -1440,62 +1461,61 @@ impl eframe::App for CbzApp {
                             self.settings.epub_theme = self.settings.epub_theme.next();
                         }
                     } else {
-                    
-                    let spread_label = match self.spread_mode {
-                        SpreadMode::Single => "1 Page",
-                        SpreadMode::Double => "2 Pages",
-                    };
-                    if ui
-                        .button(spread_label)
-                        .on_hover_text(format!(
-                            "Toggle 1-Page / 2-Page spread ({})",
-                            hotkeys::primary_label(Action::ToggleSpread)
-                        ))
-                        .clicked()
-                    {
-                        self.toggle_spread_mode();
-                    }
+                        let spread_label = match self.spread_mode {
+                            SpreadMode::Single => "1 Page",
+                            SpreadMode::Double => "2 Pages",
+                        };
+                        if ui
+                            .button(spread_label)
+                            .on_hover_text(format!(
+                                "Toggle 1-Page / 2-Page spread ({})",
+                                hotkeys::primary_label(Action::ToggleSpread)
+                            ))
+                            .clicked()
+                        {
+                            self.toggle_spread_mode();
+                        }
 
-                    let rtl_label = if self.rtl_mode { "RTL" } else { "LTR" };
-                    if ui
-                        .button(rtl_label)
-                        .on_hover_text(format!(
-                            "Toggle Manga Right-to-Left ({})",
-                            hotkeys::primary_label(Action::ToggleRtl)
-                        ))
-                        .clicked()
-                    {
-                        self.rtl_mode = !self.rtl_mode;
-                    }
+                        let rtl_label = if self.rtl_mode { "RTL" } else { "LTR" };
+                        if ui
+                            .button(rtl_label)
+                            .on_hover_text(format!(
+                                "Toggle Manga Right-to-Left ({})",
+                                hotkeys::primary_label(Action::ToggleRtl)
+                            ))
+                            .clicked()
+                        {
+                            self.rtl_mode = !self.rtl_mode;
+                        }
 
-                    ui.separator();
+                        ui.separator();
 
-                    if ui
-                        .button("-")
-                        .on_hover_text("Zoom out (Ctrl + Scroll)")
-                        .clicked()
-                    {
-                        self.apply_zoom(0.8);
-                    }
-                    let zoom_pct = format!("{}%", (self.zoom * 100.0).round() as u32);
-                    if ui
-                        .button(zoom_pct)
-                        .on_hover_text(format!(
-                            "Reset zoom and pan ({})",
-                            hotkeys::primary_label(Action::Escape)
-                        ))
-                        .clicked()
-                    {
-                        self.reset_view();
-                    }
-                
-                    if ui
-                        .button("+")
-                        .on_hover_text("Zoom in (Ctrl + Scroll)")
-                        .clicked()
-                    {
-                        self.apply_zoom(1.25);
-                    }
+                        if ui
+                            .button("-")
+                            .on_hover_text("Zoom out (Ctrl + Scroll)")
+                            .clicked()
+                        {
+                            self.apply_zoom(0.8);
+                        }
+                        let zoom_pct = format!("{}%", (self.zoom * 100.0).round() as u32);
+                        if ui
+                            .button(zoom_pct)
+                            .on_hover_text(format!(
+                                "Reset zoom and pan ({})",
+                                hotkeys::primary_label(Action::Escape)
+                            ))
+                            .clicked()
+                        {
+                            self.reset_view();
+                        }
+
+                        if ui
+                            .button("+")
+                            .on_hover_text("Zoom in (Ctrl + Scroll)")
+                            .clicked()
+                        {
+                            self.apply_zoom(1.25);
+                        }
                     }
 
                     ui.separator();

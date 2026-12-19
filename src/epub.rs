@@ -15,9 +15,17 @@ pub struct TextSpan {
 
 #[derive(Debug, Clone)]
 pub enum EpubBlock {
-    Heading { level: u8, text: String },
-    Paragraph { spans: Vec<TextSpan>, blockquote: bool },
-    Image { path: String },
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Paragraph {
+        spans: Vec<TextSpan>,
+        blockquote: bool,
+    },
+    Image {
+        path: String,
+    },
     Rule,
 }
 
@@ -185,7 +193,13 @@ fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
                 match tag.as_str() {
                     "title" | "creator" => current_meta_tag = Some(tag),
                     "item" => {
-                        record_manifest_item(&e, opf_path, &mut manifest, &mut nav_path, &mut ncx_path);
+                        record_manifest_item(
+                            &e,
+                            opf_path,
+                            &mut manifest,
+                            &mut nav_path,
+                            &mut ncx_path,
+                        );
                     }
                     "spine" => {
                         if spine_toc_id.is_none() {
@@ -204,7 +218,13 @@ fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
                 let tag = local_name_lower(&e);
                 match tag.as_str() {
                     "item" => {
-                        record_manifest_item(&e, opf_path, &mut manifest, &mut nav_path, &mut ncx_path);
+                        record_manifest_item(
+                            &e,
+                            opf_path,
+                            &mut manifest,
+                            &mut nav_path,
+                            &mut ncx_path,
+                        );
                     }
                     "itemref" => {
                         if let Some(idref) = get_attr(&e, "idref") {
@@ -272,8 +292,7 @@ fn record_manifest_item(
     let resolved = resolve_relative_path(opf_path, &href);
 
     if nav_path.is_none()
-        && get_attr(e, "properties")
-            .is_some_and(|p| p.split_whitespace().any(|tok| tok == "nav"))
+        && get_attr(e, "properties").is_some_and(|p| p.split_whitespace().any(|tok| tok == "nav"))
     {
         *nav_path = Some(resolved.clone());
     }
@@ -472,7 +491,8 @@ fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubBlock> {
                             blocks.push(EpubBlock::Rule);
                         }
                         "img" | "image" => {
-                            if let Some(src) = get_attr(&e, "src").or_else(|| get_attr(&e, "href")) {
+                            if let Some(src) = get_attr(&e, "src").or_else(|| get_attr(&e, "href"))
+                            {
                                 flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
                                 blocks.push(EpubBlock::Image {
                                     path: resolve_relative_path(chapter_path, &src),
@@ -611,11 +631,7 @@ fn get_attr(e: &BytesStart<'_>, wanted_local: &str) -> Option<String> {
 }
 
 fn resolve_relative_path(base_file: &str, href: &str) -> String {
-    let clean_href = href
-        .split(['#', '?'])
-        .next()
-        .unwrap_or(href)
-        .trim();
+    let clean_href = href.split(['#', '?']).next().unwrap_or(href).trim();
     let decoded = percent_decode(clean_href);
     let combined = if let Some(stripped) = decoded.strip_prefix('/') {
         stripped.to_string()
