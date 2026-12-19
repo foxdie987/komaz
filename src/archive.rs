@@ -1,3 +1,6 @@
+use crate::decode::{self, DecodedPage};
+use crate::pdf::PdfDocument;
+use fast_image_resize::Resizer;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use sevenz_rust2::{Archive as SevenZMeta, ArchiveReader as SevenZReader, EntryDecision, Password};
@@ -42,6 +45,7 @@ enum ArchiveFormat {
     Zip,
     SevenZ,
     Rar,
+    Pdf,
 }
 
 /// Bounded compressed-byte cache that evicts pages furthest from `focus`.
@@ -371,6 +375,7 @@ enum ArchiveBackend {
     SevenZParallel(Box<SevenZParallel>),
     SevenZCached { pages: Vec<Arc<Vec<u8>>> },
     Streamed(StreamHandle),
+    Pdf(Box<PdfDocument>),
 }
 
 pub struct ComicArchive {
@@ -384,6 +389,10 @@ impl ComicArchive {
             ArchiveFormat::Zip => Self::open_zip(path),
             ArchiveFormat::SevenZ => Self::open_7z(path),
             ArchiveFormat::Rar => Self::open_rar(path),
+            ArchiveFormat::Pdf => Ok(Self {
+                backend: ArchiveBackend::Pdf(Box::new(PdfDocument::open(path)?)),
+                comic_info: None,
+            }),
         }
     }
 
@@ -662,6 +671,7 @@ impl ComicArchive {
             ArchiveBackend::SevenZParallel(s) => s.names.len(),
             ArchiveBackend::SevenZCached { pages } => pages.len(),
             ArchiveBackend::Streamed(h) => h.shared.page_count,
+            ArchiveBackend::Pdf(pdf) => pdf.page_count(),
         }
     }
 
@@ -678,7 +688,7 @@ impl ComicArchive {
             ArchiveBackend::SevenZParallel(s) => {
                 *s.focus.lock().unwrap_or_else(|e| e.into_inner()) = page;
             }
-            ArchiveBackend::SevenZCached { .. } => {}
+            ArchiveBackend::SevenZCached { .. } | ArchiveBackend::Pdf(_) => {}
             ArchiveBackend::Streamed(h) => h.shared.set_focus(page),
         }
     }
@@ -697,8 +707,33 @@ impl ComicArchive {
         }
     }
 
-    /// Reads raw compressed image bytes for `index`. Returns `Ok(None)` if cancelled while waiting.
-    pub fn read_page_bytes(
+    /// Renders or decodes page `index` directly at `target_h`.
+    /// Returns `Ok(None)` if cancelled mid-work.
+    pub fn render_page(
+        &self,
+        index: usize,
+        target_h: u32,
+        resizer: &mut Resizer,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<DecodedPage>, String> {
+        if is_cancelled() {
+            return Ok(None);
+        }
+
+        if let ArchiveBackend::Pdf(pdf) = &self.backend {
+            return pdf.render_page(index, target_h).map(Some);
+        }
+
+        let Some(bytes) = self.read_page_bytes(index, is_cancelled)? else {
+            return Ok(None);
+        };
+        if is_cancelled() {
+            return Ok(None);
+        }
+        decode::decode_and_downscale(&bytes, index, target_h, resizer).map(Some)
+    }
+
+    fn read_page_bytes(
         &self,
         index: usize,
         is_cancelled: &dyn Fn() -> bool,
@@ -716,6 +751,7 @@ impl ComicArchive {
             ArchiveBackend::ZipParallel(z) => read_zip_parallel(z, index, is_cancelled),
             ArchiveBackend::SevenZParallel(s) => read_7z_parallel(s, index, is_cancelled),
             ArchiveBackend::Streamed(h) => h.shared.read_page(index, is_cancelled),
+            ArchiveBackend::Pdf(_) => Err("PDF pages must be rendered via render_page".into()),
         }
     }
 }
@@ -997,6 +1033,9 @@ fn detect_format(path: &Path) -> Result<ArchiveFormat, String> {
     if n >= 4 && &magic[..4] == b"PK\x03\x04" {
         return Ok(ArchiveFormat::Zip);
     }
+    if n >= 5 && &magic[..5] == b"%PDF-" {
+        return Ok(ArchiveFormat::Pdf);
+    }
     if n >= 6 && &magic[..6] == b"7z\xBC\xAF\x27\x1C" {
         return Ok(ArchiveFormat::SevenZ);
     }
@@ -1015,6 +1054,7 @@ fn detect_format(path: &Path) -> Result<ArchiveFormat, String> {
         Some("cbz" | "zip") => Ok(ArchiveFormat::Zip),
         Some("cb7" | "7z") => Ok(ArchiveFormat::SevenZ),
         Some("cbr" | "rar") => Ok(ArchiveFormat::Rar),
+        Some("pdf") => Ok(ArchiveFormat::Pdf),
         _ => Err("Unsupported archive format.".into()),
     }
 }
