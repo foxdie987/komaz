@@ -1,16 +1,14 @@
-use crate::archive::MAX_TEX_DIM;
+use crate::cache::{
+    CachedPage, PageCache, PendingUpload, REDECODE_TOLERANCE_PX, VRAM_CACHE_MAX_BYTES,
+    VRAM_CACHE_MAX_PAGES, needs_redecode_dims,
+};
+use crate::decode::MAX_TEX_DIM;
 use crate::hotkeys::{self, Action};
 use crate::loader::{PageJob, PageLoader, WorkerEvent};
 use crate::state::{AppSettings, AppState, PageNavMode, PanMode, ResumeMode};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-
-/// Bounded display-resolution VRAM cache with distance-based eviction.
-/// At 1080p–1440p (~3.5–6 MiB per page), 32 pages use ~110–190 MiB VRAM;
-/// the 256 MiB ceiling also caps memory on 4K monitors or zoomed-in pages.
-const VRAM_CACHE_MAX_PAGES: usize = 32;
-const VRAM_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Prefetch window around `current_page` (aligned with `archive.rs` stream lookahead).
 const PREFETCH_BEHIND: usize = 4;
@@ -20,7 +18,6 @@ const RAPID_NAV_WINDOW: Duration = Duration::from_millis(800);
 const MAX_UPLOADS_PER_FRAME: usize = 2;
 
 const MIN_TARGET_H: u32 = 256;
-const REDECODE_TOLERANCE_PX: u32 = 32;
 const ZOOM_SETTLE: Duration = Duration::from_millis(150);
 
 const GITHUB_URL: &str = env!("CARGO_PKG_REPOSITORY");
@@ -29,73 +26,6 @@ const GITHUB_URL: &str = env!("CARGO_PKG_REPOSITORY");
 enum SpreadMode {
     Single,
     Double,
-}
-
-struct CachedPage {
-    texture: egui::TextureHandle,
-    target_h: u32,
-    src_height: u32,
-    vram_bytes: usize,
-}
-
-struct PageCache {
-    entries: HashMap<usize, CachedPage>,
-    total_bytes: usize,
-    max_pages: usize,
-    max_bytes: usize,
-}
-
-impl PageCache {
-    fn new(max_pages: usize, max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            total_bytes: 0,
-            max_pages,
-            max_bytes,
-        }
-    }
-
-    fn get(&self, index: usize) -> Option<&CachedPage> {
-        self.entries.get(&index)
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.total_bytes = 0;
-    }
-
-    fn insert(&mut self, index: usize, page: CachedPage, focus: usize, protected: &[usize]) {
-        self.total_bytes = self.total_bytes.saturating_add(page.vram_bytes);
-        if let Some(old) = self.entries.insert(index, page) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.vram_bytes);
-        }
-        self.evict(focus, protected);
-    }
-
-    /// Drops cached textures furthest from `focus` (evicting behind before ahead on ties)
-    /// until both page-count and VRAM-byte ceilings are satisfied.
-    fn evict(&mut self, focus: usize, protected: &[usize]) {
-        while self.entries.len() > self.max_pages || self.total_bytes > self.max_bytes {
-            let victim = self
-                .entries
-                .keys()
-                .copied()
-                .filter(|idx| !protected.contains(idx))
-                .max_by_key(|&idx| (idx.abs_diff(focus), idx < focus));
-            let Some(victim) = victim else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&victim) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.vram_bytes);
-            }
-        }
-    }
-}
-
-struct PendingUpload {
-    target_h: u32,
-    src_height: u32,
-    image: egui::ColorImage,
 }
 
 pub struct CbzApp {
@@ -1414,11 +1344,4 @@ fn is_supported_archive(path: &std::path::Path) -> bool {
                 "cbz" | "zip" | "cb7" | "7z" | "cbr" | "rar"
             )
         })
-}
-
-fn needs_redecode_dims(cached_h: u32, src_height: u32, desired_h: u32) -> bool {
-    let max_h = src_height.min(MAX_TEX_DIM);
-    let effective_cached = cached_h.min(max_h);
-    let effective_desired = desired_h.min(max_h);
-    effective_cached.abs_diff(effective_desired) > REDECODE_TOLERANCE_PX
 }
