@@ -199,13 +199,19 @@ impl CbzApp {
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
         let use_two_col = self.settings.epub_columns == EpubColumns::Double && avail_w >= 640.0;
+        let dock_slider = self.show_hud && self.settings.always_show_slider && self.total_pages > 0;
+        // Keep chapter/page buttons clear of the floating bottom slider hover zone.
+        let bottom_clearance = if dock_slider { 20.0 } else { 84.0 };
 
         if use_two_col {
             let total_w = max_width.min((avail_w - 48.0).max(320.0));
             let side_margin = ((avail_w - total_w) * 0.5).max(16.0);
             let col_gap = 48.0_f32;
+            let top_pad = 24.0_f32;
+            let footer_gap = 12.0_f32;
+            let footer_h = 32.0_f32;
             let col_w = ((total_w - col_gap) * 0.5).max(200.0);
-            let col_h = (avail_h - 104.0).max(200.0);
+            let col_h = (avail_h - top_pad - footer_gap - footer_h - bottom_clearance).max(200.0);
             let max_img_h = (col_h * 0.92).max(200.0);
 
             self.ensure_epub_layout(
@@ -235,7 +241,7 @@ impl CbzApp {
             }
             let mut nav_cmd: Option<NavCmd> = None;
 
-            ui.add_space(28.0);
+            ui.add_space(top_pad);
             ui.horizontal(|ui| {
                 ui.add_space(side_margin);
 
@@ -338,11 +344,11 @@ impl CbzApp {
             });
 
             // Footer navigation bar
-            ui.add_space(12.0);
+            ui.add_space(footer_gap);
             ui.horizontal(|ui| {
                 ui.add_space(side_margin);
                 ui.allocate_ui_with_layout(
-                    egui::vec2(total_w, 32.0),
+                    egui::vec2(total_w, footer_h),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         if spread > 0 {
@@ -460,7 +466,7 @@ impl CbzApp {
                     },
                 );
             });
-            ui.add_space(48.0);
+            ui.add_space(bottom_clearance + 16.0);
         });
 
         if let Some(target) = nav_target {

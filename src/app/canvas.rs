@@ -15,7 +15,7 @@ impl CbzApp {
                     tex.id(),
                     logo_rect,
                     uv,
-                    egui::Color32::from_white_alpha(32),
+                    egui::Color32::from_white_alpha(25),
                 );
             }
 

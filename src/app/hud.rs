@@ -219,7 +219,7 @@ impl CbzApp {
             && ctx.input(|i| {
                 i.pointer
                     .hover_pos()
-                    .is_some_and(|pos| pos.y >= viewport_rect.bottom() - 60.0)
+                    .is_some_and(|pos| pos.y >= viewport_rect.bottom() - 52.0)
             });
 
         if hover_bottom || self.dragging_slider {
