@@ -6,7 +6,9 @@ use crate::decode::{self, DecodedPixels, MAX_TEX_DIM};
 use crate::epub::{EpubBlock, EpubBook};
 use crate::hotkeys::{self, Action};
 use crate::loader::{PageJob, PageLoader, WorkerEvent};
-use crate::state::{AppSettings, AppState, PageNavMode, PanMode, ReaderTheme, ResumeMode};
+use crate::state::{
+    AppSettings, AppState, EpubColumns, PageNavMode, PanMode, ReaderTheme, ResumeMode,
+};
 use fast_image_resize::Resizer;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -28,6 +30,16 @@ const GITHUB_URL: &str = env!("CARGO_PKG_REPOSITORY");
 enum SpreadMode {
     Single,
     Double,
+}
+struct EpubPageLayout {
+    generation: u64,
+    chapter: usize,
+    col_w_px: u32,
+    col_h_px: u32,
+    font_size_tenths: u32,
+    line_height_hundredths: u32,
+    loaded_images: usize,
+    columns: Vec<Vec<usize>>,
 }
 
 pub struct CbzApp {
@@ -59,10 +71,14 @@ pub struct CbzApp {
     epub_textures: HashMap<String, Option<egui::TextureHandle>>,
     show_toc: bool,
     epub_scroll_to_top: bool,
+    epub_spread: usize,
+    epub_jump_to_last_spread: bool,
+    epub_layout_cache: Option<EpubPageLayout>,
 }
 
 impl CbzApp {
     pub fn new(ctx: egui::Context, initial_file: Option<PathBuf>) -> Self {
+        install_system_fallback_fonts(&ctx);
         let state = AppState::load();
         let resume_mode = state.settings.resume_mode;
         let resume_target = state.last_file.map(|path| (path, state.last_page));
@@ -97,6 +113,9 @@ impl CbzApp {
             epub_textures: HashMap::new(),
             show_toc: false,
             epub_scroll_to_top: false,
+            epub_spread: 0,
+            epub_jump_to_last_spread: false,
+            epub_layout_cache: None,
         };
 
         if let Some(path) = initial_file {
@@ -134,6 +153,9 @@ impl CbzApp {
         self.show_toc = false;
         self.epub_scroll_to_top = false;
         self.nav_times.clear();
+        self.epub_spread = 0;
+        self.epub_jump_to_last_spread = false;
+        self.epub_layout_cache = None;
     }
 
     fn pick_file(&mut self) {
@@ -197,6 +219,40 @@ impl CbzApp {
         }
     }
 
+    fn is_epub_two_col(&self) -> bool {
+        self.is_epub_mode() && self.settings.epub_columns == EpubColumns::Double
+    }
+
+    fn toggle_epub_columns(&mut self) {
+        self.settings.epub_columns = self.settings.epub_columns.toggle();
+        self.epub_spread = 0;
+        self.epub_jump_to_last_spread = false;
+        self.epub_layout_cache = None;
+        self.epub_scroll_to_top = true;
+    }
+
+    fn epub_total_spreads(&self) -> usize {
+        self.epub_layout_cache
+            .as_ref()
+            .map(|c| c.columns.len().div_ceil(2).max(1))
+            .unwrap_or(1)
+    }
+
+    fn go_to_epub_chapter(&mut self, chapter: usize, jump_to_end: bool) {
+        if self.total_pages == 0 {
+            return;
+        }
+        let target = chapter.min(self.total_pages - 1);
+        if target != self.current_page {
+            self.current_page = target;
+            self.epub_textures.clear();
+            self.epub_scroll_to_top = true;
+            self.epub_spread = 0;
+            self.epub_jump_to_last_spread = jump_to_end;
+            self.epub_layout_cache = None;
+        }
+    }
+
     fn go_to_page(&mut self, page: usize) {
         if self.total_pages == 0 {
             return;
@@ -216,10 +272,27 @@ impl CbzApp {
     }
 
     fn next_page(&mut self) {
+        if self.is_epub_two_col() {
+            let total_spreads = self.epub_total_spreads();
+            if self.epub_spread + 1 < total_spreads {
+                self.epub_spread += 1;
+                return;
+            }
+        }
         self.go_to_page(self.current_page.saturating_add(self.step_size()));
     }
 
     fn prev_page(&mut self) {
+        if self.is_epub_two_col() {
+            if self.epub_spread > 0 {
+                self.epub_spread -= 1;
+                return;
+            }
+            if self.current_page > 0 {
+                self.go_to_epub_chapter(self.current_page - 1, true);
+            }
+            return;
+        }
         self.go_to_page(self.current_page.saturating_sub(self.step_size()));
     }
 
@@ -630,8 +703,13 @@ impl CbzApp {
                 Action::FirstPage => self.go_to_page(0),
                 Action::LastPage if self.total_pages > 0 => self.go_to_page(self.total_pages - 1),
                 Action::LastPage => {}
-                Action::ToggleSpread if !self.is_epub_mode() => self.toggle_spread_mode(),
-                Action::ToggleSpread => {}
+                Action::ToggleSpread => {
+                    if self.is_epub_mode() {
+                        self.toggle_epub_columns();
+                    } else {
+                        self.toggle_spread_mode();
+                    }
+                }
                 Action::ToggleRtl if !self.is_epub_mode() => self.rtl_mode = !self.rtl_mode,
                 Action::ToggleRtl => {}
                 Action::ToggleHud => self.show_hud = !self.show_hud,
@@ -1030,9 +1108,29 @@ impl CbzApp {
                         );
                         ui.end_row();
 
+                        ui.label("EPUB layout:");
+                        ui.horizontal(|ui| {
+                            let prev = self.settings.epub_columns;
+                            ui.radio_value(
+                                &mut self.settings.epub_columns,
+                                EpubColumns::Single,
+                                "1 Column",
+                            );
+                            ui.radio_value(
+                                &mut self.settings.epub_columns,
+                                EpubColumns::Double,
+                                "2 Columns",
+                            );
+                            if self.settings.epub_columns != prev {
+                                self.epub_spread = 0;
+                                self.epub_layout_cache = None;
+                            }
+                        });
+                        ui.end_row();
+
                         ui.label("EPUB column width:");
                         ui.add(
-                            egui::Slider::new(&mut self.settings.epub_max_width, 480.0..=1100.0)
+                            egui::Slider::new(&mut self.settings.epub_max_width, 800.0..=1500.0)
                                 .step_by(20.0)
                                 .suffix(" px"),
                         );
@@ -1262,6 +1360,83 @@ impl CbzApp {
         }
     }
 
+    fn ensure_epub_layout(
+        &mut self,
+        ui: &egui::Ui,
+        col_w: f32,
+        col_h: f32,
+        font_size: f32,
+        line_height: f32,
+        body_color: egui::Color32,
+        heading_color: egui::Color32,
+    ) {
+        let col_w_px = col_w.round() as u32;
+        let col_h_px = col_h.round() as u32;
+        let font_size_tenths = (font_size * 10.0).round() as u32;
+        let line_height_hundredths = (self.settings.epub_line_height * 100.0).round() as u32;
+        let loaded_images = self.epub_textures.len();
+
+        let cache_valid = self.epub_layout_cache.as_ref().is_some_and(|c| {
+            c.generation == self.generation
+                && c.chapter == self.current_page
+                && c.col_w_px == col_w_px
+                && c.col_h_px == col_h_px
+                && c.font_size_tenths == font_size_tenths
+                && c.line_height_hundredths == line_height_hundredths
+                && c.loaded_images == loaded_images
+        });
+
+        if cache_valid {
+            return;
+        }
+
+        let mut columns: Vec<Vec<usize>> = Vec::new();
+        if let Some(book) = self.epub_book.as_ref()
+            && let Some(chapter) = book.chapters.get(self.current_page)
+        {
+            let max_img_h = (col_h * 0.92).max(200.0);
+            let mut cur_col: Vec<usize> = Vec::new();
+            let mut used_h: f32 = 0.0;
+
+            for (idx, block) in chapter.blocks.iter().enumerate() {
+                let h = measure_epub_block_height(
+                    ui,
+                    block,
+                    &self.epub_textures,
+                    col_w,
+                    max_img_h,
+                    font_size,
+                    line_height,
+                    body_color,
+                    heading_color,
+                );
+                if !cur_col.is_empty() && used_h + h > col_h {
+                    columns.push(std::mem::take(&mut cur_col));
+                    used_h = 0.0;
+                }
+                cur_col.push(idx);
+                used_h += h;
+            }
+            if !cur_col.is_empty() {
+                columns.push(cur_col);
+            }
+        }
+        if columns.is_empty() {
+            columns.push(Vec::new());
+        }
+
+        self.epub_layout_cache = Some(EpubPageLayout {
+            generation: self.generation,
+            chapter: self.current_page,
+            col_w_px,
+            col_h_px,
+            font_size_tenths,
+            line_height_hundredths,
+            loaded_images,
+            columns,
+        });
+    }
+
     fn draw_epub_reader(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.ensure_epub_chapter_images(&ctx);
@@ -1269,13 +1444,220 @@ impl CbzApp {
         let (_bg, body_color, heading_color) = self.settings.epub_theme.colors();
         let font_size = self.settings.epub_font_size;
         let line_height = font_size * self.settings.epub_line_height;
-        let max_col_w = self.settings.epub_max_width;
+        let max_width = self.settings.epub_max_width.clamp(800.0, 1500.0);
         let current = self.current_page;
         let total = self.total_pages;
+        let generation = self.generation;
 
+        let avail_w = ui.available_width();
+        let avail_h = ui.available_height();
+        let use_two_col =
+            self.settings.epub_columns == EpubColumns::Double && avail_w >= 640.0;
+
+        if use_two_col {
+            let total_w = max_width.min((avail_w - 48.0).max(320.0));
+            let side_margin = ((avail_w - total_w) * 0.5).max(16.0);
+            let col_gap = 48.0_f32;
+            let col_w = ((total_w - col_gap) * 0.5).max(200.0);
+            let col_h = (avail_h - 104.0).max(200.0);
+            let max_img_h = (col_h * 0.92).max(200.0);
+
+            self.ensure_epub_layout(
+                ui,
+                col_w,
+                col_h,
+                font_size,
+                line_height,
+                body_color,
+                heading_color,
+            );
+
+            let total_spreads = self.epub_total_spreads();
+            if self.epub_jump_to_last_spread {
+                self.epub_spread = total_spreads.saturating_sub(1);
+                self.epub_jump_to_last_spread = false;
+            } else {
+                self.epub_spread = self.epub_spread.min(total_spreads.saturating_sub(1));
+            }
+            let spread = self.epub_spread;
+
+            enum NavCmd {
+                PrevSpread,
+                NextSpread,
+                PrevChapter,
+                NextChapter,
+            }
+            let mut nav_cmd: Option<NavCmd> = None;
+
+            ui.add_space(28.0);
+            ui.horizontal(|ui| {
+                ui.add_space(side_margin);
+
+                let left_indices = self
+                    .epub_layout_cache
+                    .as_ref()
+                    .and_then(|c| c.columns.get(spread * 2));
+                let right_indices = self
+                    .epub_layout_cache
+                    .as_ref()
+                    .and_then(|c| c.columns.get(spread * 2 + 1));
+
+                // Left column
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col_w, col_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("epub_col_l", generation, current, spread))
+                            .max_height(col_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(col_w);
+                                if let Some(book) = self.epub_book.as_ref()
+                                    && let Some(chapter) = book.chapters.get(current)
+                                    && let Some(indices) = left_indices
+                                {
+                                    for &idx in indices {
+                                        if let Some(block) = chapter.blocks.get(idx) {
+                                            draw_epub_block(
+                                                ui,
+                                                block,
+                                                &self.epub_textures,
+                                                col_w,
+                                                max_img_h,
+                                                font_size,
+                                                line_height,
+                                                body_color,
+                                                heading_color,
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                    },
+                );
+
+                // Subtle center book-gutter divider
+                let (gutter_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(col_gap, col_h), egui::Sense::hover());
+                let mid_x = gutter_rect.center().x;
+                let divider_color = egui::Color32::from_rgba_unmultiplied(
+                    body_color.r(),
+                    body_color.g(),
+                    body_color.b(),
+                    35,
+                );
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(mid_x, gutter_rect.top()),
+                        egui::pos2(mid_x, gutter_rect.bottom()),
+                    ],
+                    egui::Stroke::new(1.0, divider_color),
+                );
+
+                // Right column
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col_w, col_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("epub_col_r", generation, current, spread))
+                            .max_height(col_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(col_w);
+                                if let Some(book) = self.epub_book.as_ref()
+                                    && let Some(chapter) = book.chapters.get(current)
+                                    && let Some(indices) = right_indices
+                                {
+                                    for &idx in indices {
+                                        if let Some(block) = chapter.blocks.get(idx) {
+                                            draw_epub_block(
+                                                ui,
+                                                block,
+                                                &self.epub_textures,
+                                                col_w,
+                                                max_img_h,
+                                                font_size,
+                                                line_height,
+                                                body_color,
+                                                heading_color,
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                    },
+                );
+            });
+
+            // Footer navigation bar
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.add_space(side_margin);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(total_w, 32.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if spread > 0 {
+                            if ui.button("← Previous Page").clicked() {
+                                nav_cmd = Some(NavCmd::PrevSpread);
+                            }
+                        } else if current > 0 && ui.button("← Previous Chapter").clicked() {
+                            nav_cmd = Some(NavCmd::PrevChapter);
+                        }
+
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if spread + 1 < total_spreads {
+                                    if ui.button("Next Page →").clicked() {
+                                        nav_cmd = Some(NavCmd::NextSpread);
+                                    }
+                                } else if current + 1 < total
+                                    && ui.button("Next Chapter →").clicked()
+                                {
+                                    nav_cmd = Some(NavCmd::NextChapter);
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::centered_and_justified(
+                                        egui::Direction::LeftToRight,
+                                    ),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Ch. {} / {}  •  Spread {} / {}",
+                                                current + 1,
+                                                total,
+                                                spread + 1,
+                                                total_spreads
+                                            ))
+                                            .size(13.0)
+                                            .color(body_color),
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                    },
+                );
+            });
+
+            match nav_cmd {
+                Some(NavCmd::PrevSpread) => self.prev_page(),
+                Some(NavCmd::NextSpread) => self.next_page(),
+                Some(NavCmd::PrevChapter) => self.go_to_epub_chapter(current - 1, true),
+                Some(NavCmd::NextChapter) => self.go_to_epub_chapter(current + 1, false),
+                None => {}
+            }
+            return;
+        }
+
+        // 1-Column continuous scroll mode
         let mut nav_target: Option<usize> = None;
         let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(("epub_scroll", self.generation, current))
+            .id_salt(("epub_scroll", generation, current))
             .auto_shrink([false, false]);
         if self.epub_scroll_to_top {
             scroll = scroll.vertical_scroll_offset(0.0);
@@ -1283,110 +1665,63 @@ impl CbzApp {
         }
 
         scroll.show(ui, |ui| {
-            let avail_w = ui.available_width();
-            let col_w = max_col_w.min((avail_w - 48.0).max(240.0));
-            let side_margin = ((avail_w - col_w) * 0.5).max(16.0);
+            let inner_avail_w = ui.available_width();
+            let col_w = max_width.min((inner_avail_w - 48.0).max(240.0));
+            let side_margin = ((inner_avail_w - col_w) * 0.5).max(16.0);
+            let max_img_h = (ui.ctx().content_rect().height() * 0.85).max(300.0);
 
-            egui::Frame::NONE
-                .inner_margin(egui::Margin {
-                    left: side_margin as i8,
-                    right: side_margin as i8,
-                    top: 32,
-                    bottom: 48,
-                })
-                .show(ui, |ui| {
-                    ui.set_max_width(col_w);
+            ui.add_space(32.0);
+            ui.horizontal(|ui| {
+                ui.add_space(side_margin);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(col_w);
 
-                    let Some(book) = self.epub_book.as_ref() else {
-                        return;
-                    };
-                    let Some(chapter) = book.chapters.get(current) else {
-                        return;
-                    };
+                        let Some(book) = self.epub_book.as_ref() else {
+                            return;
+                        };
+                        let Some(chapter) = book.chapters.get(current) else {
+                            return;
+                        };
 
-                    for block in &chapter.blocks {
-                        match block {
-                            EpubBlock::Heading { level, text } => {
-                                let scale = match level {
-                                    1 => 1.55,
-                                    2 => 1.35,
-                                    3 => 1.2,
-                                    _ => 1.1,
-                                };
-                                ui.add_space(font_size * 0.6);
-                                ui.label(
-                                    egui::RichText::new(text)
-                                        .size(font_size * scale)
-                                        .strong()
-                                        .color(heading_color),
-                                );
-                                ui.add_space(font_size * 0.5);
+                        for block in &chapter.blocks {
+                            draw_epub_block(
+                                ui,
+                                block,
+                                &self.epub_textures,
+                                col_w,
+                                max_img_h,
+                                font_size,
+                                line_height,
+                                body_color,
+                                heading_color,
+                            );
+                        }
+
+                        ui.add_space(28.0);
+                        ui.separator();
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if current > 0 && ui.button("← Previous Chapter").clicked() {
+                                nav_target = Some(current - 1);
                             }
-                            EpubBlock::Paragraph { spans, blockquote } => {
-                                let mut job = egui::text::LayoutJob::default();
-                                job.wrap.max_width = if *blockquote {
-                                    (col_w - 24.0).max(120.0)
-                                } else {
-                                    col_w
-                                };
-                                for span in spans {
-                                    let fmt = egui::TextFormat {
-                                        font_id: egui::FontId::proportional(font_size),
-                                        line_height: Some(line_height),
-                                        color: if span.bold { heading_color } else { body_color },
-                                        italics: span.italic || *blockquote,
-                                        ..Default::default()
-                                    };
-                                    job.append(&span.text, 0.0, fmt);
-                                }
-
-                                if *blockquote {
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(20.0);
-                                        ui.label(job);
-                                    });
-                                } else {
-                                    ui.label(job);
-                                }
-                                ui.add_space(font_size * 0.65);
-                            }
-                            EpubBlock::Image { path } => {
-                                if let Some(Some(tex)) = self.epub_textures.get(path) {
-                                    let sz = tex.size_vec2();
-                                    if sz.x > 0.0 && sz.y > 0.0 {
-                                        let max_h =
-                                            (ui.ctx().content_rect().height() * 0.85).max(300.0);
-                                        let scale = (col_w / sz.x).min(max_h / sz.y).min(1.0);
-                                        let draw_sz = sz * scale;
-                                        ui.vertical_centered(|ui| {
-                                            ui.add(egui::Image::new((tex.id(), draw_sz)));
-                                        });
-                                        ui.add_space(font_size * 0.75);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if current + 1 < total
+                                        && ui.button("Next Chapter →").clicked()
+                                    {
+                                        nav_target = Some(current + 1);
                                     }
-                                }
-                            }
-                            EpubBlock::Rule => {
-                                ui.add_space(font_size * 0.4);
-                                ui.separator();
-                                ui.add_space(font_size * 0.4);
-                            }
-                        }
-                    }
-
-                    ui.add_space(28.0);
-                    ui.separator();
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if current > 0 && ui.button("← Previous Chapter").clicked() {
-                            nav_target = Some(current - 1);
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if current + 1 < total && ui.button("Next Chapter →").clicked() {
-                                nav_target = Some(current + 1);
-                            }
+                                },
+                            );
                         });
-                    });
-                });
+                    },
+                );
+            });
+            ui.add_space(48.0);
         });
 
         if let Some(target) = nav_target {
@@ -1429,6 +1764,17 @@ impl eframe::App for CbzApp {
                             .clicked()
                         {
                             self.show_toc = !self.show_toc;
+                        }
+
+                        if ui
+                            .button(self.settings.epub_columns.label())
+                            .on_hover_text(format!(
+                                "Toggle 1-Column / 2-Column layout ({})",
+                                hotkeys::primary_label(Action::ToggleSpread)
+                            ))
+                            .clicked()
+                        {
+                            self.toggle_epub_columns();
                         }
 
                         ui.separator();
@@ -1716,4 +2062,257 @@ fn is_supported_archive(path: &std::path::Path) -> bool {
                 "cbz" | "zip" | "cb7" | "7z" | "cbr" | "rar" | "pdf" | "epub"
             )
         })
+}
+
+fn install_system_fallback_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+
+    #[cfg(target_os = "windows")]
+    let (primary_paths, cjk_paths): (Vec<(&str, PathBuf)>, Vec<PathBuf>) = {
+        let windir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let dir = windir.join("Fonts");
+        (
+            vec![
+                ("sys_segoe_ui", dir.join("segoeui.ttf")),
+                ("sys_segoe_sym", dir.join("seguisym.ttf")),
+            ],
+            vec![
+                dir.join("YuGothR.ttc"),
+                dir.join("meiryo.ttc"),
+                dir.join("msyh.ttc"),
+            ],
+        )
+    };
+
+    #[cfg(target_os = "macos")]
+    let (primary_paths, cjk_paths): (Vec<(&str, PathBuf)>, Vec<PathBuf>) = (
+        vec![
+            (
+                "sys_sans",
+                PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+            ),
+            (
+                "sys_sym",
+                PathBuf::from("/System/Library/Fonts/Apple Symbols.ttf"),
+            ),
+        ],
+        vec![PathBuf::from(
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        )],
+    );
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let (primary_paths, cjk_paths): (Vec<(&str, PathBuf)>, Vec<PathBuf>) = (
+        vec![
+            (
+                "sys_dejavu",
+                PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            ),
+            (
+                "sys_noto_sym",
+                PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"),
+            ),
+            (
+                "sys_noto_sym2",
+                PathBuf::from("/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf"),
+            ),
+        ],
+        vec![PathBuf::from(
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        )],
+    );
+
+    let mut added = false;
+    let mut register = |name: &str, bytes: Vec<u8>| {
+        fonts
+            .font_data
+            .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push(name.to_owned());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push(name.to_owned());
+        added = true;
+    };
+
+    for (name, path) in primary_paths {
+        if let Ok(bytes) = std::fs::read(&path) {
+            register(name, bytes);
+        }
+    }
+
+    for path in cjk_paths {
+        if let Ok(bytes) = std::fs::read(&path) {
+            register("sys_cjk", bytes);
+            break;
+        }
+    }
+
+    if added {
+        ctx.set_fonts(fonts);
+    }
+}
+
+fn make_paragraph_job(
+    spans: &[crate::epub::TextSpan],
+    blockquote: bool,
+    col_w: f32,
+    font_size: f32,
+    line_height: f32,
+    body_color: egui::Color32,
+    heading_color: egui::Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = if blockquote {
+        (col_w - 24.0).max(120.0)
+    } else {
+        col_w
+    };
+    for span in spans {
+        let fmt = egui::TextFormat {
+            font_id: egui::FontId::proportional(font_size),
+            line_height: Some(line_height),
+            color: if span.bold { heading_color } else { body_color },
+            italics: span.italic || blockquote,
+            ..Default::default()
+        };
+        job.append(&span.text, 0.0, fmt);
+    }
+    job
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_epub_block_height(
+    ui: &egui::Ui,
+    block: &EpubBlock,
+    textures: &HashMap<String, Option<egui::TextureHandle>>,
+    col_w: f32,
+    max_img_h: f32,
+    font_size: f32,
+    line_height: f32,
+    body_color: egui::Color32,
+    heading_color: egui::Color32,
+) -> f32 {
+    match block {
+        EpubBlock::Heading { level, text } => {
+            let scale = match level {
+                1 => 1.55,
+                2 => 1.35,
+                3 => 1.2,
+                _ => 1.1,
+            };
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = col_w;
+            job.append(
+                text,
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(font_size * scale),
+                    color: heading_color,
+                    ..Default::default()
+                },
+            );
+            ui.painter().layout_job(job).size().y + font_size * 1.1 + 8.0
+        }
+        EpubBlock::Paragraph { spans, blockquote } => {
+            let job = make_paragraph_job(
+                spans,
+                *blockquote,
+                col_w,
+                font_size,
+                line_height,
+                body_color,
+                heading_color,
+            );
+            ui.painter().layout_job(job).size().y + font_size * 0.65 + 4.0
+        }
+        EpubBlock::Image { path } => {
+            if let Some(Some(tex)) = textures.get(path) {
+                let sz = tex.size_vec2();
+                if sz.x > 0.0 && sz.y > 0.0 {
+                    let scale = (col_w / sz.x).min(max_img_h / sz.y).min(1.0);
+                    return sz.y * scale + font_size * 0.75 + 6.0;
+                }
+            }
+            0.0
+        }
+        EpubBlock::Rule => font_size * 0.8 + 12.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_epub_block(
+    ui: &mut egui::Ui,
+    block: &EpubBlock,
+    textures: &HashMap<String, Option<egui::TextureHandle>>,
+    col_w: f32,
+    max_img_h: f32,
+    font_size: f32,
+    line_height: f32,
+    body_color: egui::Color32,
+    heading_color: egui::Color32,
+) {
+    match block {
+        EpubBlock::Heading { level, text } => {
+            let scale = match level {
+                1 => 1.55,
+                2 => 1.35,
+                3 => 1.2,
+                _ => 1.1,
+            };
+            ui.add_space(font_size * 0.6);
+            ui.label(
+                egui::RichText::new(text)
+                    .size(font_size * scale)
+                    .strong()
+                    .color(heading_color),
+            );
+            ui.add_space(font_size * 0.5);
+        }
+        EpubBlock::Paragraph { spans, blockquote } => {
+            let job = make_paragraph_job(
+                spans,
+                *blockquote,
+                col_w,
+                font_size,
+                line_height,
+                body_color,
+                heading_color,
+            );
+            if *blockquote {
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    ui.label(job);
+                });
+            } else {
+                ui.label(job);
+            }
+            ui.add_space(font_size * 0.65);
+        }
+        EpubBlock::Image { path } => {
+            if let Some(Some(tex)) = textures.get(path) {
+                let sz = tex.size_vec2();
+                if sz.x > 0.0 && sz.y > 0.0 {
+                    let scale = (col_w / sz.x).min(max_img_h / sz.y).min(1.0);
+                    let draw_sz = sz * scale;
+                    ui.vertical_centered(|ui| {
+                        ui.add(egui::Image::new((tex.id(), draw_sz)));
+                    });
+                    ui.add_space(font_size * 0.75);
+                }
+            }
+        }
+        EpubBlock::Rule => {
+            ui.add_space(font_size * 0.4);
+            ui.separator();
+            ui.add_space(font_size * 0.4);
+        }
+    }
 }

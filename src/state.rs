@@ -49,6 +49,28 @@ impl ReaderTheme {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EpubColumns {
+    Single,
+    Double,
+}
+
+impl EpubColumns {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Single => "1 Col",
+            Self::Double => "2 Col",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Single => Self::Double,
+            Self::Double => Self::Single,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PanMode {
     CtrlDrag,
     Drag,
@@ -76,6 +98,7 @@ pub struct AppSettings {
     pub always_show_slider: bool,
     pub resume_mode: ResumeMode,
     pub epub_theme: ReaderTheme,
+    pub epub_columns: EpubColumns,
     pub epub_font_size: f32,
     pub epub_line_height: f32,
     pub epub_max_width: f32,
@@ -90,9 +113,10 @@ impl Default for AppSettings {
             always_show_slider: false,
             resume_mode: ResumeMode::Prompt,
             epub_theme: ReaderTheme::Dark,
+            epub_columns: EpubColumns::Double,
             epub_font_size: 19.0,
             epub_line_height: 1.55,
-            epub_max_width: 720.0,
+            epub_max_width: 1100.0,
         }
     }
 }
@@ -122,6 +146,7 @@ impl AppState {
             return Self::default();
         };
         let mut state: Self = serde_json::from_str(&raw).unwrap_or_default();
+        state.settings.epub_max_width = state.settings.epub_max_width.clamp(800.0, 1500.0);
         if state.settings.resume_mode == ResumeMode::Off {
             if state.last_file.is_some() || state.last_page != 0 {
                 state.last_file = None;
