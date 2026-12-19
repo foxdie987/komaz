@@ -1,6 +1,6 @@
 [package]
 name = "komaz"
-version = "0.2.5"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/foxdie987/komaz"
@@ -23,6 +23,7 @@ unrar = "0.5"
 quick-xml = "0.37"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+hayro = "0.9"
 
 [profile.dev.package.fast_image_resize]
 opt-level = 3
@@ -43,6 +44,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.lzma-rust2]
+opt-level = 3
+
+[profile.dev.package.hayro]
+opt-level = 3
+
+[profile.dev.package.vello_cpu]
 opt-level = 3
 
 [profile.release]

@@ -1,0 +1,765 @@
+use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use zip::ZipArchive;
+
+#[derive(Debug, Clone)]
+pub struct TextSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum EpubBlock {
+    Heading { level: u8, text: String },
+    Paragraph { spans: Vec<TextSpan>, blockquote: bool },
+    Image { path: String },
+    Rule,
+}
+
+#[derive(Debug, Clone)]
+pub struct EpubChapter {
+    pub title: String,
+    pub blocks: Vec<EpubBlock>,
+}
+
+pub struct EpubBook {
+    path: PathBuf,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub chapters: Vec<EpubChapter>,
+}
+
+pub fn is_epub(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("epub"))
+}
+
+impl EpubBook {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let file = File::open(path).map_err(|e| format!("Failed to open EPUB: {e}"))?;
+        let mut archive = ZipArchive::new(BufReader::new(file))
+            .map_err(|e| format!("Failed to read EPUB archive: {e}"))?;
+
+        let opf_path = find_opf_path(&mut archive)?;
+        let opf_bytes = read_zip_entry(&mut archive, &opf_path)
+            .ok_or_else(|| format!("Missing OPF package file '{opf_path}'"))?;
+        let opf = parse_opf(&opf_bytes, &opf_path)?;
+
+        // Build chapter-path -> TOC label lookup from EPUB 3 nav or EPUB 2 toc.ncx.
+        let mut toc_titles = HashMap::new();
+        if let Some(ref nav_path) = opf.nav_path
+            && let Some(bytes) = read_zip_entry(&mut archive, nav_path)
+        {
+            toc_titles = parse_nav_toc(&bytes, nav_path);
+        }
+        if toc_titles.is_empty()
+            && let Some(ref ncx_path) = opf.ncx_path
+            && let Some(bytes) = read_zip_entry(&mut archive, ncx_path)
+        {
+            toc_titles = parse_ncx_toc(&bytes, ncx_path);
+        }
+
+        let mut chapters = Vec::new();
+        for (idx, chapter_path) in opf.spine_paths.iter().enumerate() {
+            let Some(bytes) = read_zip_entry(&mut archive, chapter_path) else {
+                continue;
+            };
+            let blocks = parse_xhtml_chapter(&bytes, chapter_path);
+            if blocks.is_empty() {
+                continue;
+            }
+
+            let title = toc_titles
+                .get(chapter_path)
+                .cloned()
+                .or_else(|| {
+                    blocks.iter().find_map(|b| match b {
+                        EpubBlock::Heading { text, .. } if !text.is_empty() => Some(text.clone()),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_else(|| {
+                    if blocks.len() == 1 && matches!(blocks[0], EpubBlock::Image { .. }) {
+                        format!("Illustration {}", idx + 1)
+                    } else {
+                        format!("Chapter {}", chapters.len() + 1)
+                    }
+                });
+
+            chapters.push(EpubChapter { title, blocks });
+        }
+
+        if chapters.is_empty() {
+            return Err("No readable chapters found in this EPUB.".into());
+        }
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            title: opf.title,
+            author: opf.author,
+            chapters,
+        })
+    }
+
+    pub fn header_label(&self) -> Option<String> {
+        match (&self.title, &self.author) {
+            (Some(title), Some(author)) => Some(format!("{title} — {author}")),
+            (Some(title), None) => Some(title.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn read_resource(&self, entry_path: &str) -> Result<Vec<u8>, String> {
+        let file = File::open(&self.path).map_err(|e| format!("Failed to open EPUB: {e}"))?;
+        let mut archive = ZipArchive::new(BufReader::new(file))
+            .map_err(|e| format!("Failed to read EPUB archive: {e}"))?;
+        read_zip_entry(&mut archive, entry_path)
+            .ok_or_else(|| format!("Resource '{entry_path}' not found in EPUB"))
+    }
+}
+
+struct OpfData {
+    title: Option<String>,
+    author: Option<String>,
+    spine_paths: Vec<String>,
+    nav_path: Option<String>,
+    ncx_path: Option<String>,
+}
+
+fn find_opf_path(archive: &mut ZipArchive<BufReader<File>>) -> Result<String, String> {
+    if let Some(bytes) = read_zip_entry(archive, "META-INF/container.xml") {
+        let mut reader = Reader::from_reader(bytes.as_slice());
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e) | Event::Empty(e))
+                    if e.local_name().as_ref().eq_ignore_ascii_case(b"rootfile") =>
+                {
+                    if let Some(full_path) = get_attr(&e, "full-path") {
+                        return Ok(normalize_zip_path(&full_path));
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
+    // Fallback: locate the first .opf entry in the archive.
+    for i in 0..archive.len() {
+        if let Some(Ok(name)) = archive.name_for_index(i)
+            && name.to_ascii_lowercase().ends_with(".opf")
+        {
+            return Ok(name.into_owned());
+        }
+    }
+
+    Err("Could not locate OPF package file in EPUB.".into())
+}
+
+fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+
+    let mut title: Option<String> = None;
+    let mut author: Option<String> = None;
+    let mut current_meta_tag: Option<String> = None;
+    let mut manifest: HashMap<String, String> = HashMap::new();
+    let mut spine_ids: Vec<String> = Vec::new();
+    let mut nav_path: Option<String> = None;
+    let mut ncx_path: Option<String> = None;
+    let mut spine_toc_id: Option<String> = None;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = local_name_lower(&e);
+                match tag.as_str() {
+                    "title" | "creator" => current_meta_tag = Some(tag),
+                    "item" => {
+                        record_manifest_item(&e, opf_path, &mut manifest, &mut nav_path, &mut ncx_path);
+                    }
+                    "spine" => {
+                        if spine_toc_id.is_none() {
+                            spine_toc_id = get_attr(&e, "toc");
+                        }
+                    }
+                    "itemref" => {
+                        if let Some(idref) = get_attr(&e, "idref") {
+                            spine_ids.push(idref);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let tag = local_name_lower(&e);
+                match tag.as_str() {
+                    "item" => {
+                        record_manifest_item(&e, opf_path, &mut manifest, &mut nav_path, &mut ncx_path);
+                    }
+                    "itemref" => {
+                        if let Some(idref) = get_attr(&e, "idref") {
+                            spine_ids.push(idref);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if let Some(tag) = current_meta_tag.as_deref()
+                    && let Ok(text) = e.unescape()
+                {
+                    let val = text.trim();
+                    if !val.is_empty() {
+                        match tag {
+                            "title" if title.is_none() => title = Some(val.to_string()),
+                            "creator" if author.is_none() => author = Some(val.to_string()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(_)) => current_meta_tag = None,
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("Failed to parse EPUB OPF: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if ncx_path.is_none()
+        && let Some(id) = spine_toc_id
+    {
+        ncx_path = manifest.get(&id).cloned();
+    }
+
+    let spine_paths = spine_ids
+        .into_iter()
+        .filter_map(|id| manifest.get(&id).cloned())
+        .collect();
+
+    Ok(OpfData {
+        title,
+        author,
+        spine_paths,
+        nav_path,
+        ncx_path,
+    })
+}
+
+fn record_manifest_item(
+    e: &BytesStart<'_>,
+    opf_path: &str,
+    manifest: &mut HashMap<String, String>,
+    nav_path: &mut Option<String>,
+    ncx_path: &mut Option<String>,
+) {
+    let Some(id) = get_attr(e, "id") else {
+        return;
+    };
+    let Some(href) = get_attr(e, "href") else {
+        return;
+    };
+    let resolved = resolve_relative_path(opf_path, &href);
+
+    if nav_path.is_none()
+        && get_attr(e, "properties")
+            .is_some_and(|p| p.split_whitespace().any(|tok| tok == "nav"))
+    {
+        *nav_path = Some(resolved.clone());
+    }
+    if ncx_path.is_none()
+        && get_attr(e, "media-type")
+            .is_some_and(|m| m.eq_ignore_ascii_case("application/x-dtbncx+xml"))
+    {
+        *ncx_path = Some(resolved.clone());
+    }
+
+    manifest.insert(id, resolved);
+}
+
+fn parse_nav_toc(bytes: &[u8], nav_path: &str) -> HashMap<String, String> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut buf = Vec::new();
+    let mut map = HashMap::new();
+    let mut current_href: Option<String> = None;
+    let mut current_label = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) if local_name_lower(&e) == "a" => {
+                if let Some(href) = get_attr(&e, "href") {
+                    current_href = Some(resolve_relative_path(nav_path, &href));
+                    current_label.clear();
+                }
+            }
+            Ok(Event::Text(e)) if current_href.is_some() => {
+                if let Ok(t) = e.unescape() {
+                    current_label.push_str(&t);
+                }
+            }
+            Ok(Event::GeneralRef(e)) if current_href.is_some() => {
+                if let Some(decoded) = decode_general_ref(e.as_ref()) {
+                    current_label.push_str(&decoded);
+                }
+            }
+            Ok(Event::End(e)) if e.local_name().as_ref().eq_ignore_ascii_case(b"a") => {
+                if let Some(href) = current_href.take() {
+                    let clean = collapse_ws(&current_label).trim().to_string();
+                    if !clean.is_empty() {
+                        map.entry(href).or_insert(clean);
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    map
+}
+
+fn parse_ncx_toc(bytes: &[u8], ncx_path: &str) -> HashMap<String, String> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut buf = Vec::new();
+    let mut map = HashMap::new();
+    let mut in_text = false;
+    let mut pending_label = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = local_name_lower(&e);
+                if tag == "text" {
+                    in_text = true;
+                    pending_label.clear();
+                } else if tag == "content"
+                    && let Some(src) = get_attr(&e, "src")
+                {
+                    let label = collapse_ws(&pending_label).trim().to_string();
+                    if !label.is_empty() {
+                        map.entry(resolve_relative_path(ncx_path, &src))
+                            .or_insert(label);
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) if local_name_lower(&e) == "content" => {
+                if let Some(src) = get_attr(&e, "src") {
+                    let label = collapse_ws(&pending_label).trim().to_string();
+                    if !label.is_empty() {
+                        map.entry(resolve_relative_path(ncx_path, &src))
+                            .or_insert(label);
+                    }
+                }
+            }
+            Ok(Event::Text(e)) if in_text => {
+                if let Ok(t) = e.unescape() {
+                    pending_label.push_str(&t);
+                }
+            }
+            Ok(Event::GeneralRef(e)) if in_text => {
+                if let Some(decoded) = decode_general_ref(e.as_ref()) {
+                    pending_label.push_str(&decoded);
+                }
+            }
+            Ok(Event::End(e)) if e.local_name().as_ref().eq_ignore_ascii_case(b"text") => {
+                in_text = false;
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    map
+}
+
+fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubBlock> {
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().check_end_names = false;
+    let mut buf = Vec::new();
+
+    let mut blocks: Vec<EpubBlock> = Vec::new();
+    let mut current_spans: Vec<TextSpan> = Vec::new();
+    let mut heading_level: Option<u8> = None;
+    let mut heading_buf = String::new();
+
+    let mut skip_depth: usize = 0;
+    let mut bold_depth: usize = 0;
+    let mut italic_depth: usize = 0;
+    let mut quote_depth: usize = 0;
+
+    let flush_paragraph =
+        |spans: &mut Vec<TextSpan>, blocks: &mut Vec<EpubBlock>, blockquote: bool| {
+            let trimmed = trim_spans(std::mem::take(spans));
+            if !trimmed.is_empty() {
+                blocks.push(EpubBlock::Paragraph {
+                    spans: trimmed,
+                    blockquote,
+                });
+            }
+        };
+
+    let push_text = |raw: &str,
+                     heading_level: Option<u8>,
+                     heading_buf: &mut String,
+                     spans: &mut Vec<TextSpan>,
+                     bold: bool,
+                     italic: bool| {
+        let collapsed = collapse_ws(raw);
+        if collapsed.is_empty() {
+            return;
+        }
+        if heading_level.is_some() {
+            heading_buf.push_str(&collapsed);
+            return;
+        }
+        if let Some(last) = spans.last_mut()
+            && last.bold == bold
+            && last.italic == italic
+        {
+            if last.text.ends_with(' ') && collapsed.starts_with(' ') {
+                last.text.push_str(collapsed.trim_start_matches(' '));
+            } else {
+                last.text.push_str(&collapsed);
+            }
+        } else {
+            let text = if spans.last().is_some_and(|s| s.text.ends_with(' ')) {
+                collapsed.trim_start_matches(' ').to_string()
+            } else {
+                collapsed
+            };
+            if !text.is_empty() {
+                spans.push(TextSpan { text, bold, italic });
+            }
+        }
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = local_name_lower(&e);
+                if skip_depth > 0 {
+                    skip_depth += 1;
+                } else if matches!(
+                    tag.as_str(),
+                    "head" | "script" | "style" | "title" | "rt" | "rp"
+                ) {
+                    skip_depth = 1;
+                } else {
+                    match tag.as_str() {
+                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                            flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                            heading_level = tag[1..].parse::<u8>().ok();
+                            heading_buf.clear();
+                        }
+                        "p" | "div" | "li" | "section" | "article" => {
+                            flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                        }
+                        "blockquote" => {
+                            flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                            quote_depth += 1;
+                        }
+                        "b" | "strong" => bold_depth += 1,
+                        "i" | "em" | "cite" => italic_depth += 1,
+                        "br" => {
+                            if heading_level.is_some() {
+                                heading_buf.push(' ');
+                            } else {
+                                current_spans.push(TextSpan {
+                                    text: "\n".to_string(),
+                                    bold: false,
+                                    italic: false,
+                                });
+                            }
+                        }
+                        "hr" => {
+                            flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                            blocks.push(EpubBlock::Rule);
+                        }
+                        "img" | "image" => {
+                            if let Some(src) = get_attr(&e, "src").or_else(|| get_attr(&e, "href")) {
+                                flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                                blocks.push(EpubBlock::Image {
+                                    path: resolve_relative_path(chapter_path, &src),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) if skip_depth == 0 => {
+                let tag = local_name_lower(&e);
+                match tag.as_str() {
+                    "br" => {
+                        if heading_level.is_some() {
+                            heading_buf.push(' ');
+                        } else {
+                            current_spans.push(TextSpan {
+                                text: "\n".to_string(),
+                                bold: false,
+                                italic: false,
+                            });
+                        }
+                    }
+                    "hr" => {
+                        flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                        blocks.push(EpubBlock::Rule);
+                    }
+                    "img" | "image" => {
+                        if let Some(src) = get_attr(&e, "src").or_else(|| get_attr(&e, "href")) {
+                            flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                            blocks.push(EpubBlock::Image {
+                                path: resolve_relative_path(chapter_path, &src),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(e)) if skip_depth == 0 => {
+                if let Ok(text) = e.unescape() {
+                    push_text(
+                        &text,
+                        heading_level,
+                        &mut heading_buf,
+                        &mut current_spans,
+                        bold_depth > 0,
+                        italic_depth > 0,
+                    );
+                }
+            }
+            Ok(Event::GeneralRef(e)) if skip_depth == 0 => {
+                if let Some(decoded) = decode_general_ref(e.as_ref()) {
+                    push_text(
+                        &decoded,
+                        heading_level,
+                        &mut heading_buf,
+                        &mut current_spans,
+                        bold_depth > 0,
+                        italic_depth > 0,
+                    );
+                }
+            }
+            Ok(Event::CData(e)) if skip_depth == 0 => {
+                let text = String::from_utf8_lossy(e.as_ref());
+                push_text(
+                    &text,
+                    heading_level,
+                    &mut heading_buf,
+                    &mut current_spans,
+                    bold_depth > 0,
+                    italic_depth > 0,
+                );
+            }
+            Ok(Event::End(e)) => {
+                if skip_depth > 0 {
+                    skip_depth -= 1;
+                } else {
+                    let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                    match tag.as_str() {
+                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                            if let Some(level) = heading_level.take() {
+                                let clean = collapse_ws(&heading_buf).trim().to_string();
+                                if !clean.is_empty() {
+                                    blocks.push(EpubBlock::Heading { level, text: clean });
+                                }
+                            }
+                            heading_buf.clear();
+                        }
+                        "p" | "div" | "li" | "section" | "article" => {
+                            flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                        }
+                        "blockquote" => {
+                            flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                            quote_depth = quote_depth.saturating_sub(1);
+                        }
+                        "b" | "strong" => bold_depth = bold_depth.saturating_sub(1),
+                        "i" | "em" | "cite" => italic_depth = italic_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+    blocks
+}
+
+fn read_zip_entry(archive: &mut ZipArchive<BufReader<File>>, path: &str) -> Option<Vec<u8>> {
+    if let Ok(mut entry) = archive.by_name(path) {
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf).ok()?;
+        return Some(buf);
+    }
+
+    // Case-insensitive fallback for non-conforming EPUBs.
+    let idx = (0..archive.len()).find(|&i| {
+        archive
+            .name_for_index(i)
+            .is_some_and(|r| r.is_ok_and(|name| name.eq_ignore_ascii_case(path)))
+    })?;
+    let mut entry = archive.by_index(idx).ok()?;
+    let mut buf = Vec::new();
+    entry.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn local_name_lower(e: &BytesStart<'_>) -> String {
+    String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase()
+}
+
+fn get_attr(e: &BytesStart<'_>, wanted_local: &str) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        let key = String::from_utf8_lossy(attr.key.local_name().as_ref());
+        if key.eq_ignore_ascii_case(wanted_local)
+            && let Ok(val) = attr.unescape_value()
+        {
+            return Some(val.into_owned());
+        }
+    }
+    None
+}
+
+fn resolve_relative_path(base_file: &str, href: &str) -> String {
+    let clean_href = href
+        .split(['#', '?'])
+        .next()
+        .unwrap_or(href)
+        .trim();
+    let decoded = percent_decode(clean_href);
+    let combined = if let Some(stripped) = decoded.strip_prefix('/') {
+        stripped.to_string()
+    } else if let Some((dir, _)) = base_file.rsplit_once('/') {
+        format!("{dir}/{decoded}")
+    } else {
+        decoded
+    };
+    normalize_zip_path(&combined)
+}
+
+fn normalize_zip_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.replace('\\', "/").split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn trim_spans(mut spans: Vec<TextSpan>) -> Vec<TextSpan> {
+    while let Some(first) = spans.first_mut() {
+        let trimmed = first.text.trim_start().to_string();
+        if trimmed.is_empty() {
+            spans.remove(0);
+        } else {
+            first.text = trimmed;
+            break;
+        }
+    }
+    while let Some(last) = spans.last_mut() {
+        let trimmed = last.text.trim_end().to_string();
+        if trimmed.is_empty() {
+            spans.pop();
+        } else {
+            last.text = trimmed;
+            break;
+        }
+    }
+    spans
+}
+
+fn decode_general_ref(raw: &[u8]) -> Option<String> {
+    let name = std::str::from_utf8(raw).ok()?;
+    if let Some(num_str) = name.strip_prefix('#') {
+        let code = if let Some(hex) = num_str.strip_prefix(['x', 'X']) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            num_str.parse::<u32>().ok()?
+        };
+        return char::from_u32(code).map(|c| c.to_string());
+    }
+
+    let resolved = match name {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => " ",
+        "mdash" => "—",
+        "ndash" => "–",
+        "hellip" => "…",
+        "lsquo" => "‘",
+        "rsquo" => "’",
+        "ldquo" => "“",
+        "rdquo" => "”",
+        "laquo" => "«",
+        "raquo" => "»",
+        "copy" => "©",
+        "reg" => "®",
+        "trade" => "™",
+        "times" => "×",
+        "middot" => "·",
+        "bull" => "•",
+        "deg" => "°",
+        "starf" => "★",
+        _ => return None,
+    };
+    Some(resolved.to_string())
+}

@@ -4,8 +4,10 @@ mod app;
 mod archive;
 mod cache;
 mod decode;
+mod epub;
 mod hotkeys;
 mod loader;
+mod pdf;
 mod state;
 
 use std::path::PathBuf;
