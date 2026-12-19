@@ -1,0 +1,272 @@
+use super::{CbzApp, SpreadMode};
+use crate::hotkeys::{self, Action};
+
+impl CbzApp {
+    pub(super) fn draw_top_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        dock_slider: bool,
+    ) {
+        egui::Panel::top("top_bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Open")
+                    .on_hover_text(format!(
+                        "Open comic archive ({})",
+                        hotkeys::primary_label(Action::Open)
+                    ))
+                    .clicked()
+                {
+                    self.pick_file();
+                }
+
+                ui.separator();
+
+                if self.is_epub_mode() {
+                    if ui
+                        .selectable_label(self.show_toc, "Chapters")
+                        .on_hover_text("Toggle chapter list")
+                        .clicked()
+                    {
+                        self.show_toc = !self.show_toc;
+                    }
+
+                    if ui
+                        .button(self.settings.epub_columns.label())
+                        .on_hover_text(format!(
+                            "Toggle 1-Column / 2-Column layout ({})",
+                            hotkeys::primary_label(Action::ToggleSpread)
+                        ))
+                        .clicked()
+                    {
+                        self.toggle_epub_columns();
+                    }
+
+                    ui.separator();
+
+                    if ui
+                        .button("A-")
+                        .on_hover_text("Decrease font size")
+                        .clicked()
+                    {
+                        self.settings.epub_font_size =
+                            (self.settings.epub_font_size - 1.0).clamp(12.0, 36.0);
+                    }
+                    ui.label(format!("{}pt", self.settings.epub_font_size.round() as u32));
+                    if ui
+                        .button("A+")
+                        .on_hover_text("Increase font size")
+                        .clicked()
+                    {
+                        self.settings.epub_font_size =
+                            (self.settings.epub_font_size + 1.0).clamp(12.0, 36.0);
+                    }
+
+                    ui.separator();
+
+                    if ui
+                        .button(format!("Theme: {}", self.settings.epub_theme.label()))
+                        .on_hover_text("Cycle Dark / Sepia / Light theme")
+                        .clicked()
+                    {
+                        self.settings.epub_theme = self.settings.epub_theme.next();
+                    }
+                } else {
+                    let spread_label = match self.spread_mode {
+                        SpreadMode::Single => "1 Page",
+                        SpreadMode::Double => "2 Pages",
+                    };
+                    if ui
+                        .button(spread_label)
+                        .on_hover_text(format!(
+                            "Toggle 1-Page / 2-Page spread ({})",
+                            hotkeys::primary_label(Action::ToggleSpread)
+                        ))
+                        .clicked()
+                    {
+                        self.toggle_spread_mode();
+                    }
+
+                    let rtl_label = if self.rtl_mode { "RTL" } else { "LTR" };
+                    if ui
+                        .button(rtl_label)
+                        .on_hover_text(format!(
+                            "Toggle Manga Right-to-Left ({})",
+                            hotkeys::primary_label(Action::ToggleRtl)
+                        ))
+                        .clicked()
+                    {
+                        self.rtl_mode = !self.rtl_mode;
+                    }
+
+                    ui.separator();
+
+                    if ui
+                        .button("-")
+                        .on_hover_text("Zoom out (Ctrl + Scroll)")
+                        .clicked()
+                    {
+                        self.apply_zoom(0.8);
+                    }
+                    let zoom_pct = format!("{}%", (self.zoom * 100.0).round() as u32);
+                    if ui
+                        .button(zoom_pct)
+                        .on_hover_text(format!(
+                            "Reset zoom and pan ({})",
+                            hotkeys::primary_label(Action::Escape)
+                        ))
+                        .clicked()
+                    {
+                        self.reset_view();
+                    }
+                    if ui
+                        .button("+")
+                        .on_hover_text("Zoom in (Ctrl + Scroll)")
+                        .clicked()
+                    {
+                        self.apply_zoom(1.25);
+                    }
+                }
+
+                ui.separator();
+
+                if ui
+                    .button("Fullscreen")
+                    .on_hover_text(format!(
+                        "Toggle Fullscreen ({})",
+                        hotkeys::primary_label(Action::ToggleFullscreen)
+                    ))
+                    .clicked()
+                {
+                    self.toggle_fullscreen(ctx);
+                }
+
+                if ui
+                    .button("Hide HUD")
+                    .on_hover_text(format!(
+                        "Hide toolbar ({})",
+                        hotkeys::primary_label(Action::ToggleHud)
+                    ))
+                    .clicked()
+                {
+                    self.show_hud = false;
+                }
+
+                if ui
+                    .button("Settings")
+                    .on_hover_text(format!(
+                        "Open settings ({})",
+                        hotkeys::primary_label(Action::ToggleSettings)
+                    ))
+                    .clicked()
+                {
+                    self.show_settings = !self.show_settings;
+                    if self.show_settings {
+                        self.show_about = false;
+                    }
+                }
+
+                if ui
+                    .button("About")
+                    .on_hover_text(format!(
+                        "About Komaz & hotkeys ({})",
+                        hotkeys::primary_label(Action::ToggleAbout)
+                    ))
+                    .clicked()
+                {
+                    self.show_about = !self.show_about;
+                    if self.show_about {
+                        self.show_settings = false;
+                    }
+                }
+            });
+        });
+
+        if dock_slider {
+            egui::Panel::bottom("bottom_bar").show(ui, |ui| {
+                self.dragging_slider = self.draw_page_slider(ui);
+            });
+        }
+    }
+
+    pub(super) fn draw_show_hud_overlay(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.pointer.hover_pos().is_some_and(|pos| pos.y < 60.0)) {
+            egui::Area::new(egui::Id::unique("show_hud_overlay"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
+                .show(ctx, |ui| {
+                    if ui
+                        .button("Show HUD")
+                        .on_hover_text(format!(
+                            "Show toolbar ({})",
+                            hotkeys::primary_label(Action::ToggleHud)
+                        ))
+                        .clicked()
+                    {
+                        self.show_hud = true;
+                    }
+                });
+        }
+    }
+
+    pub(super) fn draw_bottom_slider_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        viewport_rect: egui::Rect,
+    ) {
+        let hover_bottom = !self.show_about
+            && !self.show_settings
+            && ctx.input(|i| {
+                i.pointer
+                    .hover_pos()
+                    .is_some_and(|pos| pos.y >= viewport_rect.bottom() - 60.0)
+            });
+
+        if hover_bottom || self.dragging_slider {
+            egui::Area::new(egui::Id::unique("bottom_slider_overlay"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -10.0))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_width((viewport_rect.width() - 40.0).max(200.0));
+                        self.dragging_slider = self.draw_page_slider(ui);
+                    });
+                });
+        } else {
+            self.dragging_slider = false;
+        }
+    }
+
+    fn draw_page_slider(&mut self, ui: &mut egui::Ui) -> bool {
+        ui.horizontal(|ui| {
+            let mut page_display = self.current_page + 1;
+            let slider =
+                egui::Slider::new(&mut page_display, 1..=self.total_pages).show_value(false);
+
+            ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(80.0);
+            let resp = ui.add(slider);
+            if resp.changed() {
+                self.go_to_page(page_display - 1);
+            }
+
+            let page_label = if self.is_epub_mode() {
+                format!("Ch. {} / {}", self.current_page + 1, self.total_pages)
+            } else {
+                match self.spread_mode {
+                    SpreadMode::Double if self.current_page + 1 < self.total_pages => {
+                        format!(
+                            "{}-{} / {}",
+                            self.current_page + 1,
+                            self.current_page + 2,
+                            self.total_pages
+                        )
+                    }
+                    _ => format!("{} / {}", self.current_page + 1, self.total_pages),
+                }
+            };
+            ui.label(page_label);
+            resp.dragged()
+        })
+        .inner
+    }
+}

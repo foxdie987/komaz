@@ -1,0 +1,321 @@
+use super::{CbzApp, SpreadMode};
+use crate::state::{PageNavMode, PanMode, ResumeMode};
+
+impl CbzApp {
+    pub(super) fn draw_canvas(&mut self, ui: &mut egui::Ui) {
+        if self.total_pages == 0 {
+            let rect = ui.max_rect();
+            ui.vertical_centered(|ui| {
+                ui.add_space((rect.height() * 0.42).max(20.0));
+                let msg = self.status_msg.as_deref().unwrap_or(
+                    "Drop a comic or book (.cbz, .cbr, .cb7, .pdf, .epub) here or press Ctrl+O to open",
+                );
+                ui.label(
+                    egui::RichText::new(msg)
+                        .size(18.0)
+                        .color(egui::Color32::LIGHT_GRAY),
+                );
+
+                if self.status_msg.is_none()
+                    && self.settings.resume_mode != ResumeMode::Off
+                    && let Some((path, page)) = self.resume_target.clone()
+                {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("last comic");
+
+                    ui.add_space(16.0);
+                    let btn = egui::Button::new(
+                        egui::RichText::new(format!(
+                            "Continue reading: {name} (Page {})",
+                            page + 1
+                        ))
+                        .size(15.0),
+                    )
+                    .min_size(egui::vec2(0.0, 34.0));
+
+                    if ui
+                        .add(btn)
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                    {
+                        self.open_file_at(path, page);
+                    }
+                }
+            });
+            return;
+        }
+
+        // If any visible page failed to decode, display the error with a Retry button.
+        if !self.page_errors.is_empty() {
+            let failed: Vec<usize> = self
+                .visible_pages()
+                .into_iter()
+                .filter(|idx| self.page_errors.contains_key(idx))
+                .collect();
+
+            if !failed.is_empty() {
+                let rect = ui.max_rect();
+                ui.vertical_centered(|ui| {
+                    ui.add_space((rect.height() * 0.42).max(20.0));
+                    for &idx in &failed {
+                        if let Some(err) = self.page_errors.get(&idx) {
+                            ui.colored_label(
+                                egui::Color32::LIGHT_RED,
+                                format!("Page {}: {err}", idx + 1),
+                            );
+                        }
+                    }
+                    ui.add_space(8.0);
+                    if ui.button("Retry").clicked() {
+                        for &idx in &failed {
+                            self.page_errors.remove(&idx);
+                        }
+                        self.sync_cache();
+                    }
+                });
+                self.draw_nav_arrows(ui, rect, !self.show_about && !self.show_settings);
+                return;
+            }
+        }
+
+        let sense = match self.settings.page_nav_mode {
+            PageNavMode::ClickZones => egui::Sense::HOVER | egui::Sense::CLICK | egui::Sense::DRAG,
+            PageNavMode::ArrowButtons => egui::Sense::HOVER | egui::Sense::DRAG,
+        };
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), sense);
+
+        if (response.clicked() || response.drag_started())
+            && let Some(id) = ui.ctx().memory(|m| m.focused())
+        {
+            ui.ctx().memory_mut(|m| m.surrender_focus(id));
+        }
+
+        let ctrl_held = ui.input(|i| i.modifiers.ctrl);
+        let can_pan = match self.settings.pan_mode {
+            PanMode::CtrlDrag => ctrl_held,
+            PanMode::Drag => true,
+        };
+        if response.dragged() && can_pan {
+            self.pan += response.drag_delta();
+        }
+
+        if self.settings.page_nav_mode == PageNavMode::ClickZones {
+            self.handle_click_zones(ui, rect, &response, ctrl_held);
+        }
+
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let painter = ui.painter_at(rect);
+
+        match self.spread_mode {
+            SpreadMode::Single => {
+                if let Some(cached) = self.textures.get(self.current_page) {
+                    let tex = &cached.texture;
+                    let img_size = fit_size(tex.size_vec2(), rect.size()) * self.zoom;
+                    self.pan = clamp_pan(self.pan, img_size, rect.size());
+                    let img_rect = egui::Rect::from_center_size(rect.center() + self.pan, img_size);
+                    painter.image(tex.id(), img_rect, uv, egui::Color32::WHITE);
+                } else {
+                    draw_loading(&painter, rect);
+                }
+            }
+            SpreadMode::Double => {
+                let first = self.textures.get(self.current_page).map(|c| &c.texture);
+                let second = self.textures.get(self.current_page + 1).map(|c| &c.texture);
+
+                match (first, second) {
+                    (Some(first_tex), Some(second_tex)) => {
+                        let (l_tex, r_tex) = if self.rtl_mode {
+                            (second_tex, first_tex)
+                        } else {
+                            (first_tex, second_tex)
+                        };
+
+                        let gap = 6.0;
+                        let l_sz = l_tex.size_vec2();
+                        let r_sz = r_tex.size_vec2();
+
+                        let norm_l_w = l_sz.x / l_sz.y;
+                        let norm_r_w = r_sz.x / r_sz.y;
+                        let combined_aspect = norm_l_w + norm_r_w;
+
+                        let avail = egui::vec2((rect.width() - gap).max(1.0), rect.height());
+                        let base_h = (avail.y).min(avail.x / combined_aspect) * self.zoom;
+                        let l_draw = egui::vec2(norm_l_w * base_h, base_h);
+                        let r_draw = egui::vec2(norm_r_w * base_h, base_h);
+                        let total_w = l_draw.x + gap + r_draw.x;
+
+                        self.pan = clamp_pan(self.pan, egui::vec2(total_w, base_h), rect.size());
+                        let center = rect.center() + self.pan;
+                        let left_x = center.x - total_w * 0.5;
+                        let top_y = center.y - base_h * 0.5;
+
+                        let l_rect = egui::Rect::from_min_size(egui::pos2(left_x, top_y), l_draw);
+                        let r_rect = egui::Rect::from_min_size(
+                            egui::pos2(left_x + l_draw.x + gap, top_y),
+                            r_draw,
+                        );
+
+                        painter.image(l_tex.id(), l_rect, uv, egui::Color32::WHITE);
+                        painter.image(r_tex.id(), r_rect, uv, egui::Color32::WHITE);
+                    }
+                    (Some(first_tex), None) if self.current_page + 1 >= self.total_pages => {
+                        let img_size = fit_size(first_tex.size_vec2(), rect.size()) * self.zoom;
+                        self.pan = clamp_pan(self.pan, img_size, rect.size());
+                        let img_rect =
+                            egui::Rect::from_center_size(rect.center() + self.pan, img_size);
+                        painter.image(first_tex.id(), img_rect, uv, egui::Color32::WHITE);
+                    }
+                    _ => draw_loading(&painter, rect),
+                }
+            }
+        }
+
+        // Draw hover-only left/right navigation arrows when Arrow Buttons mode is selected.
+        if self.settings.page_nav_mode == PageNavMode::ArrowButtons {
+            self.draw_nav_arrows(
+                ui,
+                rect,
+                !response.dragged() && !self.show_about && !self.show_settings,
+            );
+        }
+    }
+
+    fn handle_click_zones(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        response: &egui::Response,
+        ctrl_held: bool,
+    ) {
+        if self.total_pages <= 1
+            || self.show_about
+            || self.show_settings
+            || self.dragging_slider
+            || ctrl_held
+            || response.dragged()
+            || response.drag_stopped()
+        {
+            return;
+        }
+
+        // Left 35% and right 35% flip pages; middle 30% stays neutral.
+        let zone_w = rect.width() * 0.35;
+        let (can_left, can_right) = self.can_navigate_sides();
+
+        if response.hovered()
+            && let Some(pos) = response.hover_pos()
+        {
+            let in_left = can_left && pos.x <= rect.left() + zone_w;
+            let in_right = can_right && pos.x >= rect.right() - zone_w;
+            if in_left || in_right {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+
+        if response.clicked()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            if can_left && pos.x <= rect.left() + zone_w {
+                self.navigate_left();
+            } else if can_right && pos.x >= rect.right() - zone_w {
+                self.navigate_right();
+            }
+        }
+    }
+
+    fn draw_nav_arrows(&mut self, ui: &mut egui::Ui, rect: egui::Rect, allow_hover: bool) {
+        if !allow_hover || self.total_pages <= 1 {
+            return;
+        }
+        let Some(pos) = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+        else {
+            return;
+        };
+        if !rect.contains(pos) {
+            return;
+        }
+
+        let zone_w = 90.0_f32.min(rect.width() * 0.2);
+        let (can_left, can_right) = self.can_navigate_sides();
+
+        // Left edge hover zone
+        if can_left && pos.x <= rect.left() + zone_w {
+            let center = egui::pos2(rect.left() + 36.0, rect.center().y);
+            if draw_arrow_button(ui.ctx(), center, true, "nav_left_overlay") {
+                self.navigate_left();
+            }
+        }
+
+        // Right edge hover zone
+        if can_right && pos.x >= rect.right() - zone_w {
+            let center = egui::pos2(rect.right() - 36.0, rect.center().y);
+            if draw_arrow_button(ui.ctx(), center, false, "nav_right_overlay") {
+                self.navigate_right();
+            }
+        }
+    }
+}
+
+fn fit_size(image_size: egui::Vec2, viewport: egui::Vec2) -> egui::Vec2 {
+    if image_size.x <= 0.0 || image_size.y <= 0.0 {
+        return egui::Vec2::ZERO;
+    }
+    let scale = (viewport.x / image_size.x).min(viewport.y / image_size.y);
+    image_size * scale
+}
+
+fn clamp_pan(pan: egui::Vec2, content_size: egui::Vec2, viewport: egui::Vec2) -> egui::Vec2 {
+    let max_x = ((content_size.x + viewport.x) * 0.5 - 60.0).max(0.0);
+    let max_y = ((content_size.y + viewport.y) * 0.5 - 60.0).max(0.0);
+    egui::vec2(pan.x.clamp(-max_x, max_x), pan.y.clamp(-max_y, max_y))
+}
+
+fn draw_loading(painter: &egui::Painter, rect: egui::Rect) {
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "Loading page...",
+        egui::FontId::proportional(16.0),
+        egui::Color32::GRAY,
+    );
+}
+
+fn draw_arrow_button(ctx: &egui::Context, center: egui::Pos2, point_left: bool, id: &str) -> bool {
+    let radius = 24.0;
+    let top_left = egui::pos2(center.x - radius, center.y - radius);
+
+    egui::Area::new(egui::Id::unique(id))
+        .order(egui::Order::Foreground)
+        .fixed_pos(top_left)
+        .show(ctx, |ui| {
+            let (btn_rect, resp) = ui
+                .allocate_exact_size(egui::vec2(radius * 2.0, radius * 2.0), egui::Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let c = btn_rect.center();
+
+            let bg = if resp.hovered() {
+                egui::Color32::from_black_alpha(200)
+            } else {
+                egui::Color32::from_black_alpha(130)
+            };
+            let fg = egui::Color32::from_gray(235);
+
+            let painter = ui.painter();
+            painter.circle_filled(c, radius, bg);
+
+            // Draw a crisp vector chevron (< or >)
+            let dir = if point_left { -1.0 } else { 1.0 };
+            let tip = egui::pos2(c.x + dir * 5.0, c.y);
+            let top = egui::pos2(c.x - dir * 4.0, c.y - 9.0);
+            let bot = egui::pos2(c.x - dir * 4.0, c.y + 9.0);
+            let stroke = egui::Stroke::new(2.5, fg);
+
+            painter.line_segment([top, tip], stroke);
+            painter.line_segment([tip, bot], stroke);
+
+            resp.clicked()
+        })
+        .inner
+}
