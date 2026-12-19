@@ -1451,8 +1451,7 @@ impl CbzApp {
 
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
-        let use_two_col =
-            self.settings.epub_columns == EpubColumns::Double && avail_w >= 640.0;
+        let use_two_col = self.settings.epub_columns == EpubColumns::Double && avail_w >= 640.0;
 
         if use_two_col {
             let total_w = max_width.min((avail_w - 48.0).max(320.0));
@@ -1607,39 +1606,33 @@ impl CbzApp {
                             nav_cmd = Some(NavCmd::PrevChapter);
                         }
 
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if spread + 1 < total_spreads {
-                                    if ui.button("Next Page →").clicked() {
-                                        nav_cmd = Some(NavCmd::NextSpread);
-                                    }
-                                } else if current + 1 < total
-                                    && ui.button("Next Chapter →").clicked()
-                                {
-                                    nav_cmd = Some(NavCmd::NextChapter);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if spread + 1 < total_spreads {
+                                if ui.button("Next Page →").clicked() {
+                                    nav_cmd = Some(NavCmd::NextSpread);
                                 }
+                            } else if current + 1 < total && ui.button("Next Chapter →").clicked()
+                            {
+                                nav_cmd = Some(NavCmd::NextChapter);
+                            }
 
-                                ui.with_layout(
-                                    egui::Layout::centered_and_justified(
-                                        egui::Direction::LeftToRight,
-                                    ),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "Ch. {} / {}  •  Spread {} / {}",
-                                                current + 1,
-                                                total,
-                                                spread + 1,
-                                                total_spreads
-                                            ))
-                                            .size(13.0)
-                                            .color(body_color),
-                                        );
-                                    },
-                                );
-                            },
-                        );
+                            ui.with_layout(
+                                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Ch. {} / {}  •  Spread {} / {}",
+                                            current + 1,
+                                            total,
+                                            spread + 1,
+                                            total_spreads
+                                        ))
+                                        .size(13.0)
+                                        .color(body_color),
+                                    );
+                                },
+                            );
+                        });
                     },
                 );
             });
@@ -1710,8 +1703,7 @@ impl CbzApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if current + 1 < total
-                                        && ui.button("Next Chapter →").clicked()
+                                    if current + 1 < total && ui.button("Next Chapter →").clicked()
                                     {
                                         nav_target = Some(current + 1);
                                     }
@@ -2098,9 +2090,7 @@ fn install_system_fallback_fonts(ctx: &egui::Context) {
                 PathBuf::from("/System/Library/Fonts/Apple Symbols.ttf"),
             ),
         ],
-        vec![PathBuf::from(
-            "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        )],
+        vec![PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc")],
     );
 
     #[cfg(all(unix, not(target_os = "macos")))]
