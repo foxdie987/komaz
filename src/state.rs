@@ -3,6 +3,52 @@ use std::fs;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReaderTheme {
+    Dark,
+    Sepia,
+    Light,
+}
+
+impl ReaderTheme {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Sepia => "Sepia",
+            Self::Light => "Light",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Dark => Self::Sepia,
+            Self::Sepia => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+
+    pub fn colors(self) -> (egui::Color32, egui::Color32, egui::Color32) {
+        // (background, body text, strong/heading text)
+        match self {
+            Self::Dark => (
+                egui::Color32::from_rgb(24, 24, 28),
+                egui::Color32::from_rgb(218, 218, 224),
+                egui::Color32::from_rgb(245, 245, 250),
+            ),
+            Self::Sepia => (
+                egui::Color32::from_rgb(244, 236, 216),
+                egui::Color32::from_rgb(59, 47, 47),
+                egui::Color32::from_rgb(35, 24, 20),
+            ),
+            Self::Light => (
+                egui::Color32::from_rgb(250, 250, 250),
+                egui::Color32::from_rgb(36, 41, 47),
+                egui::Color32::from_rgb(15, 18, 22),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PanMode {
     CtrlDrag,
     Drag,
@@ -29,6 +75,10 @@ pub struct AppSettings {
     pub page_nav_mode: PageNavMode,
     pub always_show_slider: bool,
     pub resume_mode: ResumeMode,
+    pub epub_theme: ReaderTheme,
+    pub epub_font_size: f32,
+    pub epub_line_height: f32,
+    pub epub_max_width: f32,
 }
 
 impl Default for AppSettings {
@@ -39,6 +89,10 @@ impl Default for AppSettings {
             page_nav_mode: PageNavMode::ClickZones,
             always_show_slider: false,
             resume_mode: ResumeMode::Prompt,
+            epub_theme: ReaderTheme::Dark,
+            epub_font_size: 19.0,
+            epub_line_height: 1.55,
+            epub_max_width: 720.0,
         }
     }
 }

@@ -1,5 +1,6 @@
 use crate::archive::{ComicArchive, ComicInfo};
-use crate::decode::{self, DecodedPixels};
+use crate::decode::DecodedPixels;
+use crate::epub::{self, EpubBook};
 use fast_image_resize::Resizer;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -20,6 +21,11 @@ pub enum WorkerEvent {
         path: PathBuf,
         total_pages: usize,
         comic_info: Option<ComicInfo>,
+    },
+    EpubOpened {
+        generation: u64,
+        path: PathBuf,
+        book: Box<EpubBook>,
     },
     PageReady {
         generation: u64,
@@ -44,6 +50,7 @@ impl WorkerEvent {
     pub fn generation(&self) -> u64 {
         match self {
             Self::Opened { generation, .. }
+            | Self::EpubOpened { generation, .. }
             | Self::PageReady { generation, .. }
             | Self::OpenError { generation, .. }
             | Self::PageError { generation, .. } => *generation,
@@ -146,6 +153,39 @@ impl PageLoader {
                         path = newer.1;
                     }
 
+                    if epub::is_epub(&path) {
+                        let result = EpubBook::open(&path);
+                        let should_wake = {
+                            let mut st = lock_state(&shared.0);
+                            if !st.running || st.generation != generation {
+                                false
+                            } else {
+                                st.archive = None;
+                                match result {
+                                    Ok(book) => {
+                                        let _ = event_tx.send(WorkerEvent::EpubOpened {
+                                            generation,
+                                            path,
+                                            book: Box::new(book),
+                                        });
+                                        true
+                                    }
+                                    Err(message) => {
+                                        let _ = event_tx.send(WorkerEvent::OpenError {
+                                            generation,
+                                            message,
+                                        });
+                                        true
+                                    }
+                                }
+                            }
+                        };
+                        if should_wake {
+                            request_wake(&ctx, &wake_pending);
+                        }
+                        continue;
+                    }
+
                     let result = ComicArchive::open(&path);
 
                     let should_wake = {
@@ -218,13 +258,18 @@ impl PageLoader {
                     let check_stale = || lock_state(&shared.0).is_stale(generation, job);
 
                     let work = std::panic::AssertUnwindSafe(|| -> Option<WorkerEvent> {
-                        // Checkpoint 1: before reading archive bytes.
+                        // Checkpoint 1: before reading/rendering page.
                         if check_stale() {
                             return None;
                         }
 
-                        let bytes = match archive.read_page_bytes(job.index, &check_stale) {
-                            Ok(Some(bytes)) => bytes,
+                        let decoded = match archive.render_page(
+                            job.index,
+                            job.target_h,
+                            &mut resizer,
+                            &check_stale,
+                        ) {
+                            Ok(Some(decoded)) => decoded,
                             Ok(None) => return None,
                             Err(message) => {
                                 return Some(WorkerEvent::PageError {
@@ -236,7 +281,7 @@ impl PageLoader {
                             }
                         };
 
-                        // Checkpoint 2: before CPU-heavy PNG decode & Lanczos3 resize.
+                        // Checkpoint 2: before ColorImage copy & delivery.
                         if check_stale() {
                             return None;
                         }
