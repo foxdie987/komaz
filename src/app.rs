@@ -2,15 +2,21 @@ use crate::archive::MAX_TEX_DIM;
 use crate::hotkeys::{self, Action};
 use crate::loader::{PageJob, PageLoader, WorkerEvent};
 use crate::state::{AppSettings, AppState, PageNavMode, PanMode, ResumeMode};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// Sliding VRAM cache window around `current_page`: keeps up to
-/// `CACHE_BEHIND + 1 + CACHE_AHEAD` display-resolution textures resident
-/// (~4–6 MB each at 1080p–1440p instead of ~128 MB for raw 4000×6000 scans).
-const CACHE_BEHIND: usize = 2;
-const CACHE_AHEAD: usize = 4;
+/// Bounded display-resolution VRAM cache with distance-based eviction.
+/// At 1080p–1440p (~3.5–6 MiB per page), 32 pages use ~110–190 MiB VRAM;
+/// the 256 MiB ceiling also caps memory on 4K monitors or zoomed-in pages.
+const VRAM_CACHE_MAX_PAGES: usize = 32;
+const VRAM_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Prefetch window around `current_page` (aligned with `archive.rs` stream lookahead).
+const PREFETCH_BEHIND: usize = 4;
+const PREFETCH_AHEAD_BASE: usize = 6;
+const PREFETCH_AHEAD_MAX: usize = 12;
+const RAPID_NAV_WINDOW: Duration = Duration::from_millis(800);
 const MAX_UPLOADS_PER_FRAME: usize = 2;
 
 const MIN_TARGET_H: u32 = 256;
@@ -29,6 +35,67 @@ struct CachedPage {
     texture: egui::TextureHandle,
     target_h: u32,
     src_height: u32,
+    vram_bytes: usize,
+}
+
+struct PageCache {
+    entries: HashMap<usize, CachedPage>,
+    total_bytes: usize,
+    max_pages: usize,
+    max_bytes: usize,
+}
+
+impl PageCache {
+    fn new(max_pages: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_pages,
+            max_bytes,
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&CachedPage> {
+        self.entries.get(&index)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn insert(
+        &mut self,
+        index: usize,
+        page: CachedPage,
+        focus: usize,
+        protected: &[usize],
+    ) {
+        self.total_bytes = self.total_bytes.saturating_add(page.vram_bytes);
+        if let Some(old) = self.entries.insert(index, page) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.vram_bytes);
+        }
+        self.evict(focus, protected);
+    }
+
+    /// Drops cached textures furthest from `focus` (evicting behind before ahead on ties)
+    /// until both page-count and VRAM-byte ceilings are satisfied.
+    fn evict(&mut self, focus: usize, protected: &[usize]) {
+        while self.entries.len() > self.max_pages || self.total_bytes > self.max_bytes {
+            let victim = self
+                .entries
+                .keys()
+                .copied()
+                .filter(|idx| !protected.contains(idx))
+                .max_by_key(|&idx| (idx.abs_diff(focus), idx < focus));
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.vram_bytes);
+            }
+        }
+    }
 }
 
 struct PendingUpload {
@@ -54,9 +121,10 @@ pub struct CbzApp {
     pan: egui::Vec2,
     viewport_height_px: u32,
     zoom_dirty_since: Option<Instant>,
+    nav_times: VecDeque<Instant>,
     fullscreen_fallback: bool,
     status_msg: Option<String>,
-    textures: HashMap<usize, CachedPage>,
+    textures: PageCache,
     pending_uploads: HashMap<usize, PendingUpload>,
     page_errors: HashMap<usize, String>,
     pending_resume_page: Option<usize>,
