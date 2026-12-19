@@ -258,7 +258,6 @@ impl PageLoader {
                     let check_stale = || lock_state(&shared.0).is_stale(generation, job);
 
                     let work = std::panic::AssertUnwindSafe(|| -> Option<WorkerEvent> {
-                        // Checkpoint 1: before reading/rendering page.
                         if check_stale() {
                             return None;
                         }
@@ -280,33 +279,6 @@ impl PageLoader {
                                 });
                             }
                         };
-
-                        // Checkpoint 2: before ColorImage copy & delivery.
-                        if check_stale() {
-                            return None;
-                        }
-
-                        let decoded = match decode::decode_and_downscale(
-                            &bytes,
-                            job.index,
-                            job.target_h,
-                            &mut resizer,
-                        ) {
-                            Ok(decoded) => decoded,
-                            Err(message) => {
-                                return Some(WorkerEvent::PageError {
-                                    generation,
-                                    index: job.index,
-                                    target_h: job.target_h,
-                                    message,
-                                });
-                            }
-                        };
-
-                        // Checkpoint 3: before ColorImage copy & delivery.
-                        if check_stale() {
-                            return None;
-                        }
 
                         let size = [decoded.width as usize, decoded.height as usize];
                         let image = match decoded.pixels {

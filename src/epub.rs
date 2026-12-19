@@ -303,14 +303,7 @@ fn parse_nav_toc(bytes: &[u8], nav_path: &str) -> HashMap<String, String> {
                 }
             }
             Ok(Event::Text(e)) if current_href.is_some() => {
-                if let Ok(t) = e.unescape() {
-                    current_label.push_str(&t);
-                }
-            }
-            Ok(Event::GeneralRef(e)) if current_href.is_some() => {
-                if let Some(decoded) = decode_general_ref(e.as_ref()) {
-                    current_label.push_str(&decoded);
-                }
+                current_label.push_str(&decode_xml_text(e.as_ref()));
             }
             Ok(Event::End(e)) if e.local_name().as_ref().eq_ignore_ascii_case(b"a") => {
                 if let Some(href) = current_href.take() {
@@ -362,14 +355,7 @@ fn parse_ncx_toc(bytes: &[u8], ncx_path: &str) -> HashMap<String, String> {
                 }
             }
             Ok(Event::Text(e)) if in_text => {
-                if let Ok(t) = e.unescape() {
-                    pending_label.push_str(&t);
-                }
-            }
-            Ok(Event::GeneralRef(e)) if in_text => {
-                if let Some(decoded) = decode_general_ref(e.as_ref()) {
-                    pending_label.push_str(&decoded);
-                }
+                pending_label.push_str(&decode_xml_text(e.as_ref()));
             }
             Ok(Event::End(e)) if e.local_name().as_ref().eq_ignore_ascii_case(b"text") => {
                 in_text = false;
@@ -527,28 +513,15 @@ fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubBlock> {
                 }
             }
             Ok(Event::Text(e)) if skip_depth == 0 => {
-                if let Ok(text) = e.unescape() {
-                    push_text(
-                        &text,
-                        heading_level,
-                        &mut heading_buf,
-                        &mut current_spans,
-                        bold_depth > 0,
-                        italic_depth > 0,
-                    );
-                }
-            }
-            Ok(Event::GeneralRef(e)) if skip_depth == 0 => {
-                if let Some(decoded) = decode_general_ref(e.as_ref()) {
-                    push_text(
-                        &decoded,
-                        heading_level,
-                        &mut heading_buf,
-                        &mut current_spans,
-                        bold_depth > 0,
-                        italic_depth > 0,
-                    );
-                }
+                let text = decode_xml_text(e.as_ref());
+                push_text(
+                    &text,
+                    heading_level,
+                    &mut heading_buf,
+                    &mut current_spans,
+                    bold_depth > 0,
+                    italic_depth > 0,
+                );
             }
             Ok(Event::CData(e)) if skip_depth == 0 => {
                 let text = String::from_utf8_lossy(e.as_ref());
@@ -624,8 +597,11 @@ fn local_name_lower(e: &BytesStart<'_>) -> String {
 
 fn get_attr(e: &BytesStart<'_>, wanted_local: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
-        let key = String::from_utf8_lossy(attr.key.local_name().as_ref());
-        if key.eq_ignore_ascii_case(wanted_local)
+        if attr
+            .key
+            .local_name()
+            .as_ref()
+            .eq_ignore_ascii_case(wanted_local.as_bytes())
             && let Ok(val) = attr.unescape_value()
         {
             return Some(val.into_owned());
@@ -652,8 +628,9 @@ fn resolve_relative_path(base_file: &str, href: &str) -> String {
 }
 
 fn normalize_zip_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
     let mut parts: Vec<&str> = Vec::new();
-    for seg in path.replace('\\', "/").split('/') {
+    for seg in normalized.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
@@ -724,8 +701,33 @@ fn trim_spans(mut spans: Vec<TextSpan>) -> Vec<TextSpan> {
     spans
 }
 
-fn decode_general_ref(raw: &[u8]) -> Option<String> {
-    let name = std::str::from_utf8(raw).ok()?;
+fn decode_xml_text(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    if !text.contains('&') {
+        return text.into_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_ref();
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';')
+            && semi > 0
+            && semi <= 12
+            && let Some(decoded) = decode_entity(&after_amp[..semi])
+        {
+            out.push_str(&decoded);
+            rest = &after_amp[semi + 1..];
+            continue;
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entity(name: &str) -> Option<String> {
     if let Some(num_str) = name.strip_prefix('#') {
         let code = if let Some(hex) = num_str.strip_prefix(['x', 'X']) {
             u32::from_str_radix(hex, 16).ok()?
