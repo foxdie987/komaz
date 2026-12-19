@@ -396,16 +396,18 @@ impl ComicArchive {
         let mut comic_info_idx: Option<usize> = None;
 
         for i in 0..archive.len() {
-            let entry = archive
-                .by_index(i)
-                .map_err(|e| format!("Failed to inspect archive entry {i}: {e}"))?;
+            let name = match archive.name_for_index(i) {
+                Some(Ok(n)) => n.into_owned(),
+                Some(Err(_)) => {
+                    let entry = archive
+                        .by_index_raw(i)
+                        .map_err(|e| format!("Failed to inspect archive entry {i}: {e}"))?;
+                    String::from_utf8_lossy(entry.name_raw()).into_owned()
+                }
+                None => continue,
+            };
 
-            let name = entry.name().map_or_else(
-                |_| String::from_utf8_lossy(entry.name_raw()).into_owned(),
-                |n| n.into_owned(),
-            );
-
-            if entry.is_dir() || is_ignored_path(&name) {
+            if name.ends_with('/') || name.ends_with('\\') || is_ignored_path(&name) {
                 continue;
             }
             if comic_info_idx.is_none() && is_comic_info(&name) {
@@ -579,40 +581,46 @@ impl ComicArchive {
     }
 
     fn open_rar(path: &Path) -> Result<Self, String> {
-        let mut archive = unrar::Archive::new(path)
-            .open_for_processing()
+        let listing = unrar::Archive::new(path)
+            .open_for_listing()
             .map_err(|e| format!("Failed to read RAR/CBR archive: {e}"))?;
 
+        let is_solid = listing.is_solid();
         let mut names = Vec::new();
-        let mut comic_info: Option<ComicInfo> = None;
+        let mut comic_info_entry: Option<(String, usize)> = None;
+        let mut file_ordinal: usize = 0;
 
-        while let Some(header) = archive
-            .read_header()
-            .map_err(|e| format!("Failed to inspect RAR entry: {e}"))?
-        {
-            let entry = header.entry();
+        for header in listing {
+            let entry = header.map_err(|e| format!("Failed to inspect RAR entry: {e}"))?;
+            if !entry.is_file() {
+                continue;
+            }
+            let pos = file_ordinal;
+            file_ordinal += 1;
+
             let name = entry.filename.to_string_lossy().into_owned();
-            let is_file = entry.is_file() && !is_ignored_path(&name);
-
-            if is_file && comic_info.is_none() && is_comic_info(&name) {
-                let (bytes, next) = header
-                    .read()
-                    .map_err(|e| format!("Failed to read ComicInfo.xml: {e}"))?;
-                comic_info = parse_comic_info(&bytes);
-                archive = next;
-            } else {
-                if is_file && is_supported_image(&name) {
-                    names.push(name);
-                }
-                archive = header
-                    .skip()
-                    .map_err(|e| format!("Failed to skip RAR entry: {e}"))?;
+            if is_ignored_path(&name) {
+                continue;
+            }
+            if comic_info_entry.is_none() && is_comic_info(&name) {
+                comic_info_entry = Some((name, pos));
+            } else if is_supported_image(&name) {
+                names.push(name);
             }
         }
 
         if names.is_empty() {
             return Err("No supported images found in this archive.".into());
         }
+
+        // Only read ComicInfo.xml on open if the archive is non-solid or it is the first file,
+        // matching open_7z so solid .cbr files never decompress payloads just for metadata.
+        let comic_info = match comic_info_entry {
+            Some((target_name, pos)) if !is_solid || pos == 0 => {
+                Self::read_rar_comic_info(path, &target_name)
+            }
+            _ => None,
+        };
 
         names.sort_by(|a, b| natord::compare(a, b));
         let page_count = names.len();
@@ -633,6 +641,19 @@ impl ComicArchive {
             backend: ArchiveBackend::Streamed(StreamHandle { shared }),
             comic_info,
         })
+    }
+
+    fn read_rar_comic_info(path: &Path, target_name: &str) -> Option<ComicInfo> {
+        let mut archive = unrar::Archive::new(path).open_for_processing().ok()?;
+        while let Some(header) = archive.read_header().ok()? {
+            let entry = header.entry();
+            if entry.is_file() && entry.filename.to_string_lossy() == target_name {
+                let (bytes, _) = header.read().ok()?;
+                return parse_comic_info(&bytes);
+            }
+            archive = header.skip().ok()?;
+        }
+        None
     }
 
     pub fn page_count(&self) -> usize {
