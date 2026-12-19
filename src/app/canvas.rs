@@ -5,6 +5,20 @@ impl CbzApp {
     pub(super) fn draw_canvas(&mut self, ui: &mut egui::Ui) {
         if self.total_pages == 0 {
             let rect = ui.max_rect();
+
+            if let Some(tex) = &self.logo_texture {
+                let max_side = (rect.width().min(rect.height()) * 0.42).clamp(180.0, 380.0);
+                let logo_size = fit_size(tex.size_vec2(), egui::vec2(max_side, max_side));
+                let logo_rect = egui::Rect::from_center_size(rect.center(), logo_size);
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter_at(rect).image(
+                    tex.id(),
+                    logo_rect,
+                    uv,
+                    egui::Color32::from_white_alpha(32),
+                );
+            }
+
             ui.vertical_centered(|ui| {
                 ui.add_space((rect.height() * 0.42).max(20.0));
                 let msg = self.status_msg.as_deref().unwrap_or(

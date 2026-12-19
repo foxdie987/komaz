@@ -66,11 +66,13 @@ pub struct CbzApp {
     epub_spread: usize,
     epub_jump_to_last_spread: bool,
     epub_layout_cache: Option<EpubPageLayout>,
+    logo_texture: Option<egui::TextureHandle>,
 }
 
 impl CbzApp {
     pub fn new(ctx: egui::Context, initial_file: Option<PathBuf>) -> Self {
         fonts::install_system_fallback_fonts(&ctx);
+        let logo_texture = load_logo_texture(&ctx);
         let state = AppState::load();
         let resume_mode = state.settings.resume_mode;
         let resume_target = state.last_file.map(|path| (path, state.last_page));
@@ -78,6 +80,7 @@ impl CbzApp {
         let loader = PageLoader::spawn(ctx);
         let mut app = Self {
             loader,
+            logo_texture,
             generation: 0,
             current_file: None,
             total_pages: 0,
@@ -806,4 +809,17 @@ fn is_supported_archive(path: &std::path::Path) -> bool {
                 "cbz" | "zip" | "cb7" | "7z" | "cbr" | "rar" | "pdf" | "epub"
             )
         })
+}
+
+fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(crate::APP_ICON_PNG)
+        .ok()?
+        .into_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    Some(ctx.load_texture(
+        "komaz_welcome_logo",
+        color_image,
+        egui::TextureOptions::LINEAR,
+    ))
 }
