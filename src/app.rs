@@ -2,10 +2,12 @@ use crate::cache::{
     CachedPage, PageCache, PendingUpload, REDECODE_TOLERANCE_PX, VRAM_CACHE_MAX_BYTES,
     VRAM_CACHE_MAX_PAGES, needs_redecode_dims,
 };
-use crate::decode::MAX_TEX_DIM;
+use crate::decode::{self, DecodedPixels, MAX_TEX_DIM};
+use crate::epub::{EpubBlock, EpubBook};
 use crate::hotkeys::{self, Action};
 use crate::loader::{PageJob, PageLoader, WorkerEvent};
-use crate::state::{AppSettings, AppState, PageNavMode, PanMode, ResumeMode};
+use crate::state::{AppSettings, AppState, PageNavMode, PanMode, ReaderTheme, ResumeMode};
+use fast_image_resize::Resizer;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -53,6 +55,10 @@ pub struct CbzApp {
     page_errors: HashMap<usize, String>,
     pending_resume_page: Option<usize>,
     resume_target: Option<(PathBuf, usize)>,
+    epub_book: Option<EpubBook>,
+    epub_textures: HashMap<String, Option<egui::TextureHandle>>,
+    show_toc: bool,
+    epub_scroll_to_top: bool,
 }
 
 impl CbzApp {
@@ -87,6 +93,10 @@ impl CbzApp {
             textures: PageCache::new(VRAM_CACHE_MAX_PAGES, VRAM_CACHE_MAX_BYTES),
             pending_uploads: HashMap::new(),
             page_errors: HashMap::new(),
+            epub_book: None,
+            epub_textures: HashMap::new(),
+            show_toc: false,
+            epub_scroll_to_top: false,
         };
 
         if let Some(path) = initial_file {
@@ -119,32 +129,22 @@ impl CbzApp {
         self.pending_resume_page = Some(start_page);
         self.status_msg = Some(format!("Loading {}...", path.display()));
         self.loader.open(self.generation, path);
+        self.epub_book = None;
+        self.epub_textures.clear();
+        self.show_toc = false;
+        self.epub_scroll_to_top = false;
+        self.nav_times.clear();
     }
 
     fn pick_file(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Comic Archives", &["cbz", "zip", "cb7", "7z", "cbr", "rar"])
+            .add_filter(
+                "Comics, PDF & EPUB",
+                &["cbz", "zip", "cb7", "7z", "cbr", "rar", "pdf", "epub"],
+            )
             .pick_file()
         {
             self.open_file(path);
-        }
-    }
-
-    fn step_size(&self) -> usize {
-        match self.spread_mode {
-            SpreadMode::Single => 1,
-            SpreadMode::Double => 2,
-        }
-    }
-
-    fn normalize_page(&self, page: usize) -> usize {
-        if self.total_pages == 0 {
-            return 0;
-        }
-        let clamped = page.min(self.total_pages - 1);
-        match self.spread_mode {
-            SpreadMode::Single => clamped,
-            SpreadMode::Double => (clamped / 2) * 2,
         }
     }
 
@@ -169,6 +169,34 @@ impl CbzApp {
         self.sync_cache();
     }
 
+    fn is_epub_mode(&self) -> bool {
+        self.epub_book.is_some()
+    }
+
+    fn step_size(&self) -> usize {
+        if self.is_epub_mode() {
+            return 1;
+        }
+        match self.spread_mode {
+            SpreadMode::Single => 1,
+            SpreadMode::Double => 2,
+        }
+    }
+
+    fn normalize_page(&self, page: usize) -> usize {
+        if self.total_pages == 0 {
+            return 0;
+        }
+        let clamped = page.min(self.total_pages - 1);
+        if self.is_epub_mode() {
+            return clamped;
+        }
+        match self.spread_mode {
+            SpreadMode::Single => clamped,
+            SpreadMode::Double => (clamped / 2) * 2,
+        }
+    }
+
     fn go_to_page(&mut self, page: usize) {
         if self.total_pages == 0 {
             return;
@@ -176,9 +204,14 @@ impl CbzApp {
         let target = self.normalize_page(page);
         if target != self.current_page {
             self.current_page = target;
-            self.nav_times.push_back(Instant::now());
-            self.reset_view();
-            self.sync_cache();
+            if self.is_epub_mode() {
+                self.epub_textures.clear();
+                self.epub_scroll_to_top = true;
+            } else {
+                self.nav_times.push_back(Instant::now());
+                self.reset_view();
+                self.sync_cache();
+            }
         }
     }
 
@@ -469,6 +502,27 @@ impl CbzApp {
                         }
                     }
                 }
+                WorkerEvent::EpubOpened { path, book, .. } => {
+                    let header = book.header_label().or_else(|| {
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string)
+                    });
+                    if let Some(title) = header {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                            "{title} — Komaz"
+                        )));
+                    }
+                    self.current_file = Some(path);
+                    self.resume_target = None;
+                    self.total_pages = book.chapters.len();
+                    self.epub_book = Some(*book);
+                    self.epub_textures.clear();
+                    let start_ch = self.pending_resume_page.take().unwrap_or(0);
+                    self.current_page = self.normalize_page(start_ch);
+                    self.epub_scroll_to_top = true;
+                    self.status_msg = None;
+                }
             }
         }
     }
@@ -548,7 +602,8 @@ impl CbzApp {
             self.open_file(path);
         }
 
-        let actions = hotkeys::poll_actions(ctx, self.rtl_mode);
+        // Inside `handle_input`, pass `false` for rtl_mode when reading reflowable EPUB:
+        let actions = hotkeys::poll_actions(ctx, !self.is_epub_mode() && self.rtl_mode);
 
         // If Settings or About is open, let Esc close them and pause page hotkeys.
         if self.show_about || self.show_settings {
@@ -575,8 +630,10 @@ impl CbzApp {
                 Action::FirstPage => self.go_to_page(0),
                 Action::LastPage if self.total_pages > 0 => self.go_to_page(self.total_pages - 1),
                 Action::LastPage => {}
-                Action::ToggleSpread => self.toggle_spread_mode(),
-                Action::ToggleRtl => self.rtl_mode = !self.rtl_mode,
+                Action::ToggleSpread if !self.is_epub_mode() => self.toggle_spread_mode(),
+                Action::ToggleSpread => {}
+                Action::ToggleRtl if !self.is_epub_mode() => self.rtl_mode = !self.rtl_mode,
+                Action::ToggleRtl => {}
                 Action::ToggleHud => self.show_hud = !self.show_hud,
                 Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
                 Action::ToggleSettings => {
@@ -598,7 +655,13 @@ impl CbzApp {
 
         let zoom_delta = ctx.input(|i| i.zoom_delta());
         if (zoom_delta - 1.0).abs() > f32::EPSILON {
-            self.apply_zoom(zoom_delta);
+            if self.is_epub_mode() {
+                let delta = if zoom_delta > 1.0 { 1.0 } else { -1.0 };
+                self.settings.epub_font_size =
+                    (self.settings.epub_font_size + delta).clamp(12.0, 36.0);
+            } else {
+                self.apply_zoom(zoom_delta);
+            }
         }
     }
 
@@ -608,7 +671,7 @@ impl CbzApp {
             ui.vertical_centered(|ui| {
                 ui.add_space((rect.height() * 0.42).max(20.0));
                 let msg = self.status_msg.as_deref().unwrap_or(
-                    "Drop a comic archive (.cbz, .cbr, .cb7) here or press Ctrl+O to open",
+                    "Drop a comic or book (.cbz, .cbr, .cb7, .pdf, .epub) here or press Ctrl+O to open",
                 );
                 ui.label(
                     egui::RichText::new(msg)
@@ -930,6 +993,38 @@ impl CbzApp {
                             ui.radio_value(&mut self.settings.resume_mode, ResumeMode::Off, "Off");
                         });
                         ui.end_row();
+
+                        ui.label("EPUB theme:");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut self.settings.epub_theme, ReaderTheme::Dark, "Dark");
+                            ui.radio_value(&mut self.settings.epub_theme, ReaderTheme::Sepia, "Sepia");
+                            ui.radio_value(&mut self.settings.epub_theme, ReaderTheme::Light, "Light");
+                        });
+                        ui.end_row();
+
+                        ui.label("EPUB font size:");
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.epub_font_size, 12.0..=36.0)
+                                .step_by(1.0)
+                                .suffix(" pt"),
+                        );
+                        ui.end_row();
+
+                        ui.label("EPUB line spacing:");
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.epub_line_height, 1.2..=2.2)
+                                .step_by(0.05)
+                                .suffix("x"),
+                        );
+                        ui.end_row();
+
+                        ui.label("EPUB column width:");
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.epub_max_width, 480.0..=1100.0)
+                                .step_by(20.0)
+                                .suffix(" px"),
+                        );
+                        ui.end_row();
                     });
 
                 ui.add_space(10.0);
@@ -975,7 +1070,7 @@ impl CbzApp {
                 });
                 ui.add_space(4.0);
                 ui.label(
-                    "A lightweight, native comic reader (CBZ / CBR / CB7) built with Rust and egui.",
+                    "A lightweight, native comic & light novel reader (CBZ / CBR / CB7 / PDF / EPUB) built with Rust and egui.",
                 );
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -1033,16 +1128,20 @@ impl CbzApp {
                 self.go_to_page(page_display - 1);
             }
 
-            let page_label = match self.spread_mode {
-                SpreadMode::Double if self.current_page + 1 < self.total_pages => {
-                    format!(
-                        "{}-{} / {}",
-                        self.current_page + 1,
-                        self.current_page + 2,
-                        self.total_pages
-                    )
+            let page_label = if self.is_epub_mode() {
+                format!("Ch. {} / {}", self.current_page + 1, self.total_pages)
+            } else {
+                match self.spread_mode {
+                    SpreadMode::Double if self.current_page + 1 < self.total_pages => {
+                        format!(
+                            "{}-{} / {}",
+                            self.current_page + 1,
+                            self.current_page + 2,
+                            self.total_pages
+                        )
+                    }
+                    _ => format!("{} / {}", self.current_page + 1, self.total_pages),
                 }
-                _ => format!("{} / {}", self.current_page + 1, self.total_pages),
             };
             ui.label(page_label);
             resp.dragged()
@@ -1067,6 +1166,219 @@ impl CbzApp {
             last_page,
         };
         state.save();
+    }
+
+    fn ensure_epub_chapter_images(&mut self, ctx: &egui::Context) {
+        let Some(book) = self.epub_book.as_ref() else {
+            return;
+        };
+        let Some(chapter) = book.chapters.get(self.current_page) else {
+            return;
+        };
+
+        let missing: Vec<String> = chapter
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                EpubBlock::Image { path } if !self.epub_textures.contains_key(path) => {
+                    Some(path.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
+        if missing.is_empty() {
+            return;
+        }
+
+        let mut resizer = Resizer::new();
+        for img_path in missing {
+            let tex = book
+                .read_resource(&img_path)
+                .ok()
+                .and_then(|bytes| decode::decode_and_downscale(&bytes, 0, 1600, &mut resizer).ok())
+                .map(|decoded| {
+                    let size = [decoded.width as usize, decoded.height as usize];
+                    let color_img = match decoded.pixels {
+                        DecodedPixels::Luma8(buf) => egui::ColorImage::from_gray(size, &buf),
+                        DecodedPixels::Rgb8(buf) => egui::ColorImage::from_rgb(size, &buf),
+                        DecodedPixels::Rgba8(buf) => {
+                            egui::ColorImage::from_rgba_unmultiplied(size, &buf)
+                        }
+                    };
+                    ctx.load_texture(
+                        format!("epub_{}_{img_path}", self.generation),
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+            self.epub_textures.insert(img_path, tex);
+        }
+    }
+
+    fn draw_epub_toc(&mut self, ui: &mut egui::Ui) {
+        if !self.show_toc || !self.is_epub_mode() {
+            return;
+        }
+
+        let mut selected: Option<usize> = None;
+        let current = self.current_page;
+
+        egui::Panel::left("epub_toc")
+            .default_size(240.0)
+            .resizable(true)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.strong("Chapters");
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if let Some(book) = self.epub_book.as_ref() {
+                        for (idx, chapter) in book.chapters.iter().enumerate() {
+                            if ui
+                                .selectable_label(idx == current, &chapter.title)
+                                .clicked()
+                            {
+                                selected = Some(idx);
+                            }
+                        }
+                    }
+                });
+            });
+
+        if let Some(idx) = selected {
+            self.go_to_page(idx);
+        }
+    }
+
+    fn draw_epub_reader(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.ensure_epub_chapter_images(&ctx);
+
+        let (_bg, body_color, heading_color) = self.settings.epub_theme.colors();
+        let font_size = self.settings.epub_font_size;
+        let line_height = font_size * self.settings.epub_line_height;
+        let max_col_w = self.settings.epub_max_width;
+        let current = self.current_page;
+        let total = self.total_pages;
+
+        let mut nav_target: Option<usize> = None;
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(("epub_scroll", self.generation, current))
+            .auto_shrink([false, false]);
+        if self.epub_scroll_to_top {
+            scroll = scroll.vertical_scroll_offset(0.0);
+            self.epub_scroll_to_top = false;
+        }
+
+        scroll.show(ui, |ui| {
+            let avail_w = ui.available_width();
+            let col_w = max_col_w.min((avail_w - 48.0).max(240.0));
+            let side_margin = ((avail_w - col_w) * 0.5).max(16.0);
+
+            egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    left: side_margin as i8,
+                    right: side_margin as i8,
+                    top: 32,
+                    bottom: 48,
+                })
+                .show(ui, |ui| {
+                    ui.set_max_width(col_w);
+
+                    let Some(book) = self.epub_book.as_ref() else {
+                        return;
+                    };
+                    let Some(chapter) = book.chapters.get(current) else {
+                        return;
+                    };
+
+                    for block in &chapter.blocks {
+                        match block {
+                            EpubBlock::Heading { level, text } => {
+                                let scale = match level {
+                                    1 => 1.55,
+                                    2 => 1.35,
+                                    3 => 1.2,
+                                    _ => 1.1,
+                                };
+                                ui.add_space(font_size * 0.6);
+                                ui.label(
+                                    egui::RichText::new(text)
+                                        .size(font_size * scale)
+                                        .strong()
+                                        .color(heading_color),
+                                );
+                                ui.add_space(font_size * 0.5);
+                            }
+                            EpubBlock::Paragraph { spans, blockquote } => {
+                                let mut job = egui::text::LayoutJob::default();
+                                job.wrap.max_width = if *blockquote {
+                                    (col_w - 24.0).max(120.0)
+                                } else {
+                                    col_w
+                                };
+                                for span in spans {
+                                    let fmt = egui::TextFormat {
+                                        font_id: egui::FontId::proportional(font_size),
+                                        line_height: Some(line_height),
+                                        color: if span.bold { heading_color } else { body_color },
+                                        italics: span.italic || *blockquote,
+                                        ..Default::default()
+                                    };
+                                    job.append(&span.text, 0.0, fmt);
+                                }
+
+                                if *blockquote {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(20.0);
+                                        ui.label(job);
+                                    });
+                                } else {
+                                    ui.label(job);
+                                }
+                                ui.add_space(font_size * 0.65);
+                            }
+                            EpubBlock::Image { path } => {
+                                if let Some(Some(tex)) = self.epub_textures.get(path) {
+                                    let sz = tex.size_vec2();
+                                    if sz.x > 0.0 && sz.y > 0.0 {
+                                        let max_h = (ui.ctx().content_rect().height() * 0.85).max(300.0);
+                                        let scale = (col_w / sz.x).min(max_h / sz.y).min(1.0);
+                                        let draw_sz = sz * scale;
+                                        ui.vertical_centered(|ui| {
+                                            ui.add(egui::Image::new((tex.id(), draw_sz)));
+                                        });
+                                        ui.add_space(font_size * 0.75);
+                                    }
+                                }
+                            }
+                            EpubBlock::Rule => {
+                                ui.add_space(font_size * 0.4);
+                                ui.separator();
+                                ui.add_space(font_size * 0.4);
+                            }
+                        }
+                    }
+
+                    ui.add_space(28.0);
+                    ui.separator();
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if current > 0 && ui.button("← Previous Chapter").clicked() {
+                            nav_target = Some(current - 1);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if current + 1 < total && ui.button("Next Chapter →").clicked() {
+                                nav_target = Some(current + 1);
+                            }
+                        });
+                    });
+                });
+        });
+
+        if let Some(target) = nav_target {
+            self.go_to_page(target);
+        }
     }
 }
 
@@ -1097,6 +1409,38 @@ impl eframe::App for CbzApp {
 
                     ui.separator();
 
+                    if self.is_epub_mode() {
+                        if ui
+                            .selectable_label(self.show_toc, "Chapters")
+                            .on_hover_text("Toggle chapter list")
+                            .clicked()
+                        {
+                            self.show_toc = !self.show_toc;
+                        }
+
+                        ui.separator();
+
+                        if ui.button("A-").on_hover_text("Decrease font size").clicked() {
+                            self.settings.epub_font_size =
+                                (self.settings.epub_font_size - 1.0).clamp(12.0, 36.0);
+                        }
+                        ui.label(format!("{}pt", self.settings.epub_font_size.round() as u32));
+                        if ui.button("A+").on_hover_text("Increase font size").clicked() {
+                            self.settings.epub_font_size =
+                                (self.settings.epub_font_size + 1.0).clamp(12.0, 36.0);
+                        }
+
+                        ui.separator();
+
+                        if ui
+                            .button(format!("Theme: {}", self.settings.epub_theme.label()))
+                            .on_hover_text("Cycle Dark / Sepia / Light theme")
+                            .clicked()
+                        {
+                            self.settings.epub_theme = self.settings.epub_theme.next();
+                        }
+                    } else {
+                    
                     let spread_label = match self.spread_mode {
                         SpreadMode::Single => "1 Page",
                         SpreadMode::Double => "2 Pages",
@@ -1144,12 +1488,14 @@ impl eframe::App for CbzApp {
                     {
                         self.reset_view();
                     }
+                
                     if ui
                         .button("+")
                         .on_hover_text("Zoom in (Ctrl + Scroll)")
                         .clicked()
                     {
                         self.apply_zoom(1.25);
+                    }
                     }
 
                     ui.separator();
@@ -1203,17 +1549,6 @@ impl eframe::App for CbzApp {
                             self.show_settings = false;
                         }
                     }
-
-                    /* if let Some(name) = self
-                        .current_file
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                    {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(name);
-                        });
-                    } */
                 });
             });
 
@@ -1239,10 +1574,22 @@ impl eframe::App for CbzApp {
                 });
         }
 
+        self.draw_epub_toc(ui);
+
+        let bg_fill = if self.is_epub_mode() {
+            self.settings.epub_theme.colors().0
+        } else {
+            egui::Color32::from_gray(20)
+        };
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(egui::Color32::from_gray(20)))
+            .frame(egui::Frame::NONE.fill(bg_fill))
             .show(ui, |ui| {
-                self.draw_canvas(ui);
+                if self.is_epub_mode() {
+                    self.draw_epub_reader(ui);
+                } else {
+                    self.draw_canvas(ui);
+                }
             });
 
         if self.total_pages > 0 && !dock_slider {
@@ -1346,7 +1693,7 @@ fn is_supported_archive(path: &std::path::Path) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "cbz" | "zip" | "cb7" | "7z" | "cbr" | "rar"
+                "cbz" | "zip" | "cb7" | "7z" | "cbr" | "rar" | "pdf" | "epub"
             )
         })
 }
