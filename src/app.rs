@@ -64,13 +64,7 @@ impl PageCache {
         self.total_bytes = 0;
     }
 
-    fn insert(
-        &mut self,
-        index: usize,
-        page: CachedPage,
-        focus: usize,
-        protected: &[usize],
-    ) {
+    fn insert(&mut self, index: usize, page: CachedPage, focus: usize, protected: &[usize]) {
         self.total_bytes = self.total_bytes.saturating_add(page.vram_bytes);
         if let Some(old) = self.entries.insert(index, page) {
             self.total_bytes = self.total_bytes.saturating_sub(old.vram_bytes);
@@ -157,9 +151,10 @@ impl CbzApp {
             pan: egui::Vec2::ZERO,
             viewport_height_px: 1080,
             zoom_dirty_since: None,
+            nav_times: VecDeque::new(),
             fullscreen_fallback: false,
             status_msg: None,
-            textures: HashMap::new(),
+            textures: PageCache::new(VRAM_CACHE_MAX_PAGES, VRAM_CACHE_MAX_BYTES),
             pending_uploads: HashMap::new(),
             page_errors: HashMap::new(),
         };
@@ -251,6 +246,7 @@ impl CbzApp {
         let target = self.normalize_page(page);
         if target != self.current_page {
             self.current_page = target;
+            self.nav_times.push_back(Instant::now());
             self.reset_view();
             self.sync_cache();
         }
@@ -352,10 +348,22 @@ impl CbzApp {
         self.set_fullscreen(ctx, next);
     }
 
-    fn cache_bounds(&self) -> (usize, usize) {
-        let min_keep = self.current_page.saturating_sub(CACHE_BEHIND);
-        let max_keep = (self.current_page + CACHE_AHEAD).min(self.total_pages - 1);
-        (min_keep, max_keep)
+    fn dynamic_prefetch_ahead(&mut self) -> usize {
+        let now = Instant::now();
+        while let Some(&t) = self.nav_times.front() {
+            if now.duration_since(t) > RAPID_NAV_WINDOW {
+                self.nav_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        (PREFETCH_AHEAD_BASE + self.nav_times.len() * 2).min(PREFETCH_AHEAD_MAX)
+    }
+
+    fn prefetch_bounds(&self, ahead: usize) -> (usize, usize) {
+        let min_idx = self.current_page.saturating_sub(PREFETCH_BEHIND);
+        let max_idx = (self.current_page + ahead).min(self.total_pages - 1);
+        (min_idx, max_idx)
     }
 
     fn desired_target_h(&self, index: usize) -> u32 {
@@ -366,37 +374,40 @@ impl CbzApp {
         }
     }
 
-    /// Keeps a sliding window of display-resolution pages in VRAM and replaces the worker queue.
+    /// Updates the prefetch queue around `current_page` while keeping distant textures
+    /// resident in VRAM until displaced by capacity/budget.
     fn sync_cache(&mut self) {
         if self.total_pages == 0 {
             return;
         }
-        let (min_keep, max_keep) = self.cache_bounds();
+        let ahead = self.dynamic_prefetch_ahead();
+        let (min_prefetch, max_prefetch) = self.prefetch_bounds(ahead);
+        let (min_accept, max_accept) = self.prefetch_bounds(PREFETCH_AHEAD_MAX);
 
-        self.textures
-            .retain(|&idx, _| idx >= min_keep && idx <= max_keep);
         self.pending_uploads
-            .retain(|&idx, _| idx >= min_keep && idx <= max_keep);
+            .retain(|&idx, _| idx >= min_accept && idx <= max_accept);
         self.page_errors
-            .retain(|&idx, _| idx >= min_keep && idx <= max_keep);
+            .retain(|&idx, _| idx >= min_accept && idx <= max_accept);
 
         let visible = self.visible_pages();
+        self.textures.evict(self.current_page, &visible);
+
         let visible_target_h = self.target_height_for_zoom(self.zoom);
         let prefetch_target_h = self.target_height_for_zoom(1.0);
         let view_settled = self.zoom_dirty_since.is_none();
 
-        // Priority order: visible page(s) first, then upcoming, then previous pages.
-        let mut priority = vec![self.current_page];
-        for offset in 1..=CACHE_AHEAD {
-            if self.current_page + offset < self.total_pages {
-                priority.push(self.current_page + offset);
+        // Priority order: visible page(s) first, then forward-biased interleaved window.
+        let mut priority: Vec<usize> = (min_prefetch..=max_prefetch).collect();
+        let cur = self.current_page;
+        priority.sort_by_key(|&idx| {
+            if visible.contains(&idx) {
+                (0usize, idx.abs_diff(cur), 0u8)
+            } else if idx >= cur {
+                (1usize, (idx - cur) * 2, 0u8)
+            } else {
+                (1usize, (cur - idx) * 3 + 1, 1u8)
             }
-        }
-        for offset in 1..=CACHE_BEHIND {
-            if let Some(prev) = self.current_page.checked_sub(offset) {
-                priority.push(prev);
-            }
-        }
+        });
 
         let mut jobs = Vec::with_capacity(priority.len());
         for idx in priority {
@@ -414,7 +425,7 @@ impl CbzApp {
                 .pending_uploads
                 .get(&idx)
                 .map(|p| (p.target_h, p.src_height))
-                .or_else(|| self.textures.get(&idx).map(|c| (c.target_h, c.src_height)));
+                .or_else(|| self.textures.get(idx).map(|c| (c.target_h, c.src_height)));
 
             let should_request = match existing {
                 // Uncached pages decode immediately (never held back by zoom settle).
@@ -484,15 +495,20 @@ impl CbzApp {
                     if self.total_pages == 0 {
                         continue;
                     }
-                    let (min_keep, max_keep) = self.cache_bounds();
-                    if index < min_keep || index > max_keep {
+                    let (min_accept, max_accept) = self.prefetch_bounds(PREFETCH_AHEAD_MAX);
+                    if index < min_accept || index > max_accept {
                         continue;
                     }
 
                     // Ignore stale arrivals if we already have an equal or closer resolution.
                     let desired_h = self.desired_target_h(index);
-                    if let Some(existing) = self.textures.get(&index)
+                    if let Some(existing) = self.textures.get(index)
                         && existing.target_h.abs_diff(desired_h) <= target_h.abs_diff(desired_h)
+                    {
+                        continue;
+                    }
+                    if let Some(pending) = self.pending_uploads.get(&index)
+                        && pending.target_h.abs_diff(desired_h) <= target_h.abs_diff(desired_h)
                     {
                         continue;
                     }
@@ -512,8 +528,8 @@ impl CbzApp {
                 }
                 WorkerEvent::PageError { index, message, .. } => {
                     if self.total_pages > 0 {
-                        let (min_keep, max_keep) = self.cache_bounds();
-                        if index >= min_keep && index <= max_keep {
+                        let (min_accept, max_accept) = self.prefetch_bounds(PREFETCH_AHEAD_MAX);
+                        if index >= min_accept && index <= max_accept {
                             self.page_errors.insert(index, message);
                         }
                     }
@@ -565,18 +581,24 @@ impl CbzApp {
     }
 
     fn upload_one_texture(&mut self, ctx: &egui::Context, index: usize, pending: PendingUpload) {
+        let [w, h] = pending.image.size;
+        let vram_bytes = w.saturating_mul(h).saturating_mul(4);
         let texture = ctx.load_texture(
             format!("page_{}_{index}", self.generation),
             pending.image,
             egui::TextureOptions::LINEAR,
         );
+        let visible = self.visible_pages();
         self.textures.insert(
             index,
             CachedPage {
                 texture,
                 target_h: pending.target_h,
                 src_height: pending.src_height,
+                vram_bytes,
             },
+            self.current_page,
+            &visible,
         );
     }
 
@@ -751,7 +773,7 @@ impl CbzApp {
 
         match self.spread_mode {
             SpreadMode::Single => {
-                if let Some(cached) = self.textures.get(&self.current_page) {
+                if let Some(cached) = self.textures.get(self.current_page) {
                     let tex = &cached.texture;
                     let img_size = fit_size(tex.size_vec2(), rect.size()) * self.zoom;
                     self.pan = clamp_pan(self.pan, img_size, rect.size());
@@ -762,11 +784,8 @@ impl CbzApp {
                 }
             }
             SpreadMode::Double => {
-                let first = self.textures.get(&self.current_page).map(|c| &c.texture);
-                let second = self
-                    .textures
-                    .get(&(self.current_page + 1))
-                    .map(|c| &c.texture);
+                let first = self.textures.get(self.current_page).map(|c| &c.texture);
+                let second = self.textures.get(self.current_page + 1).map(|c| &c.texture);
 
                 match (first, second) {
                     (Some(first_tex), Some(second_tex)) => {
