@@ -79,7 +79,7 @@ impl CbzApp {
             show_about: false,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
-            viewport_height_px: 1080,
+            viewport_height_px: 0,
             zoom_dirty_since: None,
             nav_times: VecDeque::new(),
             fullscreen_fallback: false,
@@ -223,7 +223,12 @@ impl CbzApp {
     }
 
     fn target_height_for_zoom(&self, zoom: f32) -> u32 {
-        let h = (self.viewport_height_px as f32 * zoom).round() as u32;
+        let base_h = if self.viewport_height_px == 0 {
+            1080
+        } else {
+            self.viewport_height_px
+        };
+        let h = (base_h as f32 * zoom).round() as u32;
         h.clamp(MIN_TARGET_H, MAX_TEX_DIM)
     }
 
@@ -1069,8 +1074,8 @@ impl eframe::App for CbzApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let viewport_rect = ui.max_rect();
-        self.handle_worker_events(&ctx);
         self.update_viewport_and_settle(&ctx, viewport_rect);
+        self.handle_worker_events(&ctx);
         self.handle_input(&ctx);
         self.upload_pending_textures(&ctx);
 

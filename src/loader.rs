@@ -1,5 +1,5 @@
 use crate::archive::{ComicArchive, ComicInfo};
-use crate::decode;
+use crate::decode::{self, DecodedPixels};
 use fast_image_resize::Resizer;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -263,12 +263,14 @@ impl PageLoader {
                             return None;
                         }
 
-                        let size = [
-                            decoded.image.width() as usize,
-                            decoded.image.height() as usize,
-                        ];
-                        let image =
-                            egui::ColorImage::from_rgba_unmultiplied(size, decoded.image.as_raw());
+                        let size = [decoded.width as usize, decoded.height as usize];
+                        let image = match decoded.pixels {
+                            DecodedPixels::Luma8(buf) => egui::ColorImage::from_gray(size, &buf),
+                            DecodedPixels::Rgb8(buf) => egui::ColorImage::from_rgb(size, &buf),
+                            DecodedPixels::Rgba8(buf) => {
+                                egui::ColorImage::from_rgba_unmultiplied(size, &buf)
+                            }
+                        };
 
                         Some(WorkerEvent::PageReady {
                             generation,
