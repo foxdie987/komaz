@@ -2,6 +2,8 @@
 
 mod app;
 mod archive;
+mod cache;
+mod decode;
 mod hotkeys;
 mod loader;
 mod state;

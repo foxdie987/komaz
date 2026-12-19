@@ -1,4 +1,5 @@
-use crate::archive::{self, ComicArchive, ComicInfo};
+use crate::archive::{ComicArchive, ComicInfo};
+use crate::decode;
 use fast_image_resize::Resizer;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -240,7 +241,7 @@ impl PageLoader {
                             return None;
                         }
 
-                        let decoded = match archive::decode_and_downscale(
+                        let decoded = match decode::decode_and_downscale(
                             &bytes,
                             job.index,
                             job.target_h,
