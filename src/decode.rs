@@ -4,8 +4,16 @@ use image::{DynamicImage, GenericImageView};
 
 pub const MAX_TEX_DIM: u32 = 8192;
 
+pub enum DecodedPixels {
+    Luma8(Vec<u8>),
+    Rgb8(Vec<u8>),
+    Rgba8(Vec<u8>),
+}
+
 pub struct DecodedPage {
-    pub image: image::RgbaImage,
+    pub pixels: DecodedPixels,
+    pub width: u32,
+    pub height: u32,
     pub src_width: u32,
     pub src_height: u32,
 }
@@ -42,8 +50,15 @@ pub fn decode_and_downscale(
     let (dst_w, dst_h) = target_dims(src_w, src_h, target_h);
 
     if dst_w == src_w && dst_h == src_h {
+        let pixels = match decoded {
+            DynamicImage::ImageLuma8(gray) => DecodedPixels::Luma8(gray.into_raw()),
+            DynamicImage::ImageRgb8(rgb) => DecodedPixels::Rgb8(rgb.into_raw()),
+            other => DecodedPixels::Rgba8(other.into_rgba8().into_raw()),
+        };
         return Ok(DecodedPage {
-            image: decoded.into_rgba8(),
+            pixels,
+            width: src_w,
+            height: src_h,
             src_width: src_w,
             src_height: src_h,
         });
@@ -53,30 +68,20 @@ pub fn decode_and_downscale(
         .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
         .use_alpha(false);
 
-    let rgba = match decoded {
+    let pixels = match decoded {
         DynamicImage::ImageLuma8(gray) => {
             let mut dst = Image::new(dst_w, dst_h, PixelType::U8);
             resizer
                 .resize(&gray, &mut dst, &lanczos_no_alpha)
                 .map_err(|e| format!("Failed to resize page {}: {e}", index + 1))?;
-            let mut out = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 4);
-            for &g in dst.buffer() {
-                out.extend_from_slice(&[g, g, g, 255]);
-            }
-            image::RgbaImage::from_raw(dst_w, dst_h, out)
-                .ok_or_else(|| format!("Failed to build RGBA buffer for page {}", index + 1))?
+            DecodedPixels::Luma8(dst.into_vec())
         }
         DynamicImage::ImageRgb8(rgb) => {
             let mut dst = Image::new(dst_w, dst_h, PixelType::U8x3);
             resizer
                 .resize(&rgb, &mut dst, &lanczos_no_alpha)
                 .map_err(|e| format!("Failed to resize page {}: {e}", index + 1))?;
-            let mut out = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 4);
-            for px in dst.buffer().as_chunks::<3>().0 {
-                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-            image::RgbaImage::from_raw(dst_w, dst_h, out)
-                .ok_or_else(|| format!("Failed to build RGBA buffer for page {}", index + 1))?
+            DecodedPixels::Rgb8(dst.into_vec())
         }
         other => {
             let src_rgba = other.into_rgba8();
@@ -93,13 +98,14 @@ pub fn decode_and_downscale(
             resizer
                 .resize(&src_rgba, &mut dst, &options)
                 .map_err(|e| format!("Failed to resize page {}: {e}", index + 1))?;
-            image::RgbaImage::from_raw(dst_w, dst_h, dst.into_vec())
-                .ok_or_else(|| format!("Failed to build RGBA buffer for page {}", index + 1))?
+            DecodedPixels::Rgba8(dst.into_vec())
         }
     };
 
     Ok(DecodedPage {
-        image: rgba,
+        pixels,
+        width: dst_w,
+        height: dst_h,
         src_width: src_w,
         src_height: src_h,
     })
