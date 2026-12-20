@@ -819,9 +819,7 @@ impl eframe::App for CbzApp {
         let viewport_rect = ui.max_rect();
         self.update_viewport_and_settle(&ctx, viewport_rect);
         self.handle_worker_events(&ctx);
-        if !self.cjk_fonts_loaded
-            && self.status_msg.as_deref().is_some_and(fonts::has_cjk_chars)
-        {
+        if !self.cjk_fonts_loaded && self.status_msg.as_deref().is_some_and(fonts::has_cjk_chars) {
             fonts::ensure_cjk_fallback_font(&ctx, &mut self.cjk_fonts_loaded);
         }
         self.handle_input(&ctx);
