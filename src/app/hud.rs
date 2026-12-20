@@ -233,6 +233,7 @@ impl CbzApp {
     ) {
         let hover_bottom = !self.show_about
             && !self.show_settings
+            && !(self.is_epub_mode() && self.show_toc)
             && ctx.input(|i| {
                 i.pointer
                     .hover_pos()

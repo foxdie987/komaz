@@ -825,7 +825,9 @@ impl eframe::App for CbzApp {
         self.handle_input(&ctx);
         self.upload_pending_textures(&ctx);
 
-        let dock_slider = self.show_hud && self.settings.always_show_slider && self.total_pages > 0;
+        let toc_open = self.is_epub_mode() && self.show_toc;
+        let dock_slider =
+            self.show_hud && self.settings.always_show_slider && self.total_pages > 0 && !toc_open;
 
         if self.show_hud {
             self.draw_top_bar(ui, &ctx, dock_slider);
@@ -851,8 +853,10 @@ impl eframe::App for CbzApp {
                 }
             });
 
-        if self.total_pages > 0 && !dock_slider {
+        if self.total_pages > 0 && !dock_slider && !toc_open {
             self.draw_bottom_slider_overlay(&ctx, viewport_rect);
+        } else if !dock_slider {
+            self.dragging_slider = false;
         }
 
         self.draw_settings_window(&ctx);
