@@ -67,20 +67,33 @@ pub struct CbzApp {
     epub_jump_to_last_spread: bool,
     epub_layout_cache: Option<EpubPageLayout>,
     logo_texture: Option<egui::TextureHandle>,
+    cjk_fonts_loaded: bool,
 }
 
 impl CbzApp {
     pub fn new(ctx: egui::Context, initial_file: Option<PathBuf>) -> Self {
-        fonts::install_system_fallback_fonts(&ctx);
+        fonts::install_base_fallback_fonts(&ctx);
         let logo_texture = load_logo_texture(&ctx);
         let state = AppState::load();
         let resume_mode = state.settings.resume_mode;
         let resume_target = state.last_file.map(|path| (path, state.last_page));
 
+        let mut cjk_fonts_loaded = false;
+        let startup_needs_cjk = initial_file
+            .as_ref()
+            .is_some_and(|p| fonts::has_cjk_chars(&p.to_string_lossy()))
+            || resume_target
+                .as_ref()
+                .is_some_and(|(p, _)| fonts::has_cjk_chars(&p.to_string_lossy()));
+        if startup_needs_cjk {
+            fonts::ensure_cjk_fallback_font(&ctx, &mut cjk_fonts_loaded);
+        }
+
         let loader = PageLoader::spawn(ctx);
         let mut app = Self {
             loader,
             logo_texture,
+            cjk_fonts_loaded,
             generation: 0,
             current_file: None,
             total_pages: 0,
@@ -137,9 +150,7 @@ impl CbzApp {
         self.current_file = None;
         self.total_pages = 0;
         self.current_page = 0;
-        self.zoom = 1.0;
-        self.pan = egui::Vec2::ZERO;
-        self.zoom_dirty_since = None;
+        self.clear_view_transform();
         self.pending_resume_page = Some(start_page);
         self.status_msg = Some(format!("Loading {}...", path.display()));
         self.loader.open(self.generation, path);
@@ -182,7 +193,7 @@ impl CbzApp {
             SpreadMode::Double => SpreadMode::Single,
         };
         self.current_page = self.normalize_page(self.current_page);
-        self.reset_view();
+        self.clear_view_transform();
         self.sync_cache();
     }
 
@@ -191,15 +202,52 @@ impl CbzApp {
     }
 
     fn is_epub_two_col(&self) -> bool {
-        self.is_epub_mode() && self.settings.epub_columns == EpubColumns::Double
+        self.is_epub_mode()
+            && self.settings.epub_columns == EpubColumns::Double
+            && self.epub_layout_cache.is_some()
     }
 
-    fn toggle_epub_columns(&mut self) {
-        self.settings.epub_columns = self.settings.epub_columns.toggle();
+    pub(super) fn reset_epub_layout(&mut self) {
         self.epub_spread = 0;
         self.epub_jump_to_last_spread = false;
         self.epub_layout_cache = None;
         self.epub_scroll_to_top = true;
+    }
+
+    fn toggle_epub_columns(&mut self) {
+        self.settings.epub_columns = self.settings.epub_columns.toggle();
+        self.reset_epub_layout();
+        self.save_state();
+    }
+
+    fn close_dialogs(&mut self) {
+        let was_settings = self.show_settings;
+        self.show_about = false;
+        self.show_settings = false;
+        if was_settings {
+            self.save_state();
+        }
+    }
+
+    pub(super) fn toggle_settings(&mut self) {
+        let was_settings = self.show_settings;
+        self.show_settings = !self.show_settings;
+        if self.show_settings {
+            self.show_about = false;
+        } else if was_settings {
+            self.save_state();
+        }
+    }
+
+    pub(super) fn toggle_about(&mut self) {
+        let was_settings = self.show_settings;
+        self.show_about = !self.show_about;
+        if self.show_about {
+            self.show_settings = false;
+            if was_settings {
+                self.save_state();
+            }
+        }
     }
 
     fn step_size(&self) -> usize {
@@ -238,6 +286,14 @@ impl CbzApp {
             self.epub_spread = 0;
             self.epub_jump_to_last_spread = jump_to_end;
             self.epub_layout_cache = None;
+            self.save_state();
+        } else if jump_to_end {
+            self.epub_spread = self.epub_total_spreads().saturating_sub(1);
+            self.epub_jump_to_last_spread = self.epub_layout_cache.is_none();
+        } else {
+            self.epub_spread = 0;
+            self.epub_jump_to_last_spread = false;
+            self.epub_scroll_to_top = true;
         }
     }
 
@@ -253,7 +309,7 @@ impl CbzApp {
         if target != self.current_page {
             self.current_page = target;
             self.nav_times.push_back(Instant::now());
-            self.reset_view();
+            self.clear_view_transform();
             self.sync_cache();
         }
     }
@@ -310,7 +366,7 @@ impl CbzApp {
     }
 
     fn mark_view_dirty(&mut self) {
-        if self.total_pages > 0 {
+        if self.total_pages > 0 && !self.is_epub_mode() {
             self.zoom_dirty_since = Some(Instant::now());
         }
     }
@@ -343,12 +399,17 @@ impl CbzApp {
         }
     }
 
-    fn reset_view(&mut self) {
+    fn clear_view_transform(&mut self) -> bool {
         let zoom_changed = (self.zoom - 1.0).abs() > f32::EPSILON;
         self.zoom = 1.0;
         self.pan = egui::Vec2::ZERO;
-        if zoom_changed {
-            self.mark_view_dirty();
+        self.zoom_dirty_since = None;
+        zoom_changed
+    }
+
+    fn reset_view(&mut self) {
+        if self.clear_view_transform() {
+            self.sync_cache();
         }
     }
 
@@ -510,6 +571,7 @@ impl CbzApp {
                     self.current_page = self.normalize_page(start_page);
                     self.status_msg = None;
                     self.sync_cache();
+                    self.save_state();
                 }
                 WorkerEvent::PageReady {
                     index,
@@ -520,7 +582,7 @@ impl CbzApp {
                 } => {
                     self.page_errors.remove(&index);
 
-                    if self.total_pages == 0 {
+                    if self.total_pages == 0 || self.is_epub_mode() {
                         continue;
                     }
                     let (min_accept, max_accept) = self.prefetch_bounds(PREFETCH_AHEAD_MAX);
@@ -555,7 +617,7 @@ impl CbzApp {
                     self.status_msg = Some(message);
                 }
                 WorkerEvent::PageError { index, message, .. } => {
-                    if self.total_pages > 0 {
+                    if self.total_pages > 0 && !self.is_epub_mode() {
                         let (min_accept, max_accept) = self.prefetch_bounds(PREFETCH_AHEAD_MAX);
                         if index >= min_accept && index <= max_accept {
                             self.page_errors.insert(index, message);
@@ -563,6 +625,7 @@ impl CbzApp {
                     }
                 }
                 WorkerEvent::EpubOpened { path, book, .. } => {
+                    fonts::ensure_cjk_fallback_font(ctx, &mut self.cjk_fonts_loaded);
                     let header = book.header_label().or_else(|| {
                         path.file_name()
                             .and_then(|n| n.to_str())
@@ -580,11 +643,9 @@ impl CbzApp {
                     self.epub_textures.clear();
                     let start_ch = self.pending_resume_page.take().unwrap_or(0);
                     self.current_page = self.normalize_page(start_ch);
-                    self.epub_scroll_to_top = true;
-                    self.epub_spread = 0;
-                    self.epub_jump_to_last_spread = false;
-                    self.epub_layout_cache = None;
+                    self.reset_epub_layout();
                     self.status_msg = None;
+                    self.save_state();
                 }
             }
         }
@@ -670,16 +731,13 @@ impl CbzApp {
         // If Settings or About is open, let Esc close them and pause page hotkeys.
         if self.show_about || self.show_settings {
             if actions.contains(&Action::Escape) {
-                self.show_about = false;
-                self.show_settings = false;
+                self.close_dialogs();
             }
             if actions.contains(&Action::ToggleAbout) {
-                self.show_about = !self.show_about;
-                self.show_settings = false;
+                self.toggle_about();
             }
             if actions.contains(&Action::ToggleSettings) {
-                self.show_settings = !self.show_settings;
-                self.show_about = false;
+                self.toggle_settings();
             }
             return;
         }
@@ -690,7 +748,13 @@ impl CbzApp {
                 Action::NextPage => self.next_page(),
                 Action::PrevPage => self.prev_page(),
                 Action::FirstPage => self.go_to_page(0),
-                Action::LastPage if self.total_pages > 0 => self.go_to_page(self.total_pages - 1),
+                Action::LastPage if self.total_pages > 0 => {
+                    if self.is_epub_mode() {
+                        self.go_to_epub_chapter(self.total_pages - 1, true);
+                    } else {
+                        self.go_to_page(self.total_pages - 1);
+                    }
+                }
                 Action::LastPage => {}
                 Action::ToggleSpread => {
                     if self.is_epub_mode() {
@@ -703,11 +767,8 @@ impl CbzApp {
                 Action::ToggleRtl => {}
                 Action::ToggleHud => self.show_hud = !self.show_hud,
                 Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
-                Action::ToggleSettings => {
-                    self.show_settings = true;
-                    self.show_about = false;
-                }
-                Action::ToggleAbout => self.show_about = true,
+                Action::ToggleSettings => self.toggle_settings(),
+                Action::ToggleAbout => self.toggle_about(),
                 Action::Escape => {
                     if self.is_fullscreen(ctx) {
                         self.set_fullscreen(ctx, false);
@@ -732,7 +793,7 @@ impl CbzApp {
         }
     }
 
-    fn save_state(&self) {
+    pub(super) fn save_state(&self) {
         let (last_file, last_page) = if self.settings.resume_mode == ResumeMode::Off {
             (None, 0)
         } else if let Some(ref file) = self.current_file {
@@ -758,6 +819,11 @@ impl eframe::App for CbzApp {
         let viewport_rect = ui.max_rect();
         self.update_viewport_and_settle(&ctx, viewport_rect);
         self.handle_worker_events(&ctx);
+        if !self.cjk_fonts_loaded
+            && self.status_msg.as_deref().is_some_and(fonts::has_cjk_chars)
+        {
+            fonts::ensure_cjk_fallback_font(&ctx, &mut self.cjk_fonts_loaded);
+        }
         self.handle_input(&ctx);
         self.upload_pending_textures(&ctx);
 
