@@ -87,9 +87,10 @@ impl PoolState {
     }
 
     fn is_stale(&mut self, generation: u64, job: PageJob) -> bool {
-        let stale = !self.running
-            || self.generation != generation
-            || self.wanted.get(&job.index).copied() != Some(job.target_h);
+        if !self.running || self.generation != generation {
+            return true;
+        }
+        let stale = self.wanted.get(&job.index).copied() != Some(job.target_h);
         if stale {
             self.inflight.remove(&(job.index, job.target_h));
         }

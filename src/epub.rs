@@ -3,8 +3,11 @@ use quick_xml::events::{BytesStart, Event};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Mutex;
 use zip::ZipArchive;
+
+const MAX_PREALLOC_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct TextSpan {
@@ -36,7 +39,8 @@ pub struct EpubChapter {
 }
 
 pub struct EpubBook {
-    path: PathBuf,
+    archive: Mutex<ZipArchive<BufReader<File>>>,
+    lower_index: HashMap<String, usize>,
     pub title: Option<String>,
     pub author: Option<String>,
     pub chapters: Vec<EpubChapter>,
@@ -54,28 +58,35 @@ impl EpubBook {
         let mut archive = ZipArchive::new(BufReader::new(file))
             .map_err(|e| format!("Failed to read EPUB archive: {e}"))?;
 
-        let opf_path = find_opf_path(&mut archive)?;
-        let opf_bytes = read_zip_entry(&mut archive, &opf_path)
+        let mut lower_index = HashMap::with_capacity(archive.len());
+        for i in 0..archive.len() {
+            if let Some(Ok(name)) = archive.name_for_index(i) {
+                lower_index.entry(name.to_ascii_lowercase()).or_insert(i);
+            }
+        }
+
+        let opf_path = find_opf_path(&mut archive, &lower_index)?;
+        let opf_bytes = read_zip_entry(&mut archive, &lower_index, &opf_path)
             .ok_or_else(|| format!("Missing OPF package file '{opf_path}'"))?;
         let opf = parse_opf(&opf_bytes, &opf_path)?;
 
         // Build chapter-path -> TOC label lookup from EPUB 3 nav or EPUB 2 toc.ncx.
         let mut toc_titles = HashMap::new();
         if let Some(ref nav_path) = opf.nav_path
-            && let Some(bytes) = read_zip_entry(&mut archive, nav_path)
+            && let Some(bytes) = read_zip_entry(&mut archive, &lower_index, nav_path)
         {
             toc_titles = parse_nav_toc(&bytes, nav_path);
         }
         if toc_titles.is_empty()
             && let Some(ref ncx_path) = opf.ncx_path
-            && let Some(bytes) = read_zip_entry(&mut archive, ncx_path)
+            && let Some(bytes) = read_zip_entry(&mut archive, &lower_index, ncx_path)
         {
             toc_titles = parse_ncx_toc(&bytes, ncx_path);
         }
 
         let mut chapters = Vec::new();
         for (idx, chapter_path) in opf.spine_paths.iter().enumerate() {
-            let Some(bytes) = read_zip_entry(&mut archive, chapter_path) else {
+            let Some(bytes) = read_zip_entry(&mut archive, &lower_index, chapter_path) else {
                 continue;
             };
             let blocks = parse_xhtml_chapter(&bytes, chapter_path);
@@ -108,7 +119,8 @@ impl EpubBook {
         }
 
         Ok(Self {
-            path: path.to_path_buf(),
+            archive: Mutex::new(archive),
+            lower_index,
             title: opf.title,
             author: opf.author,
             chapters,
@@ -124,10 +136,8 @@ impl EpubBook {
     }
 
     pub fn read_resource(&self, entry_path: &str) -> Result<Vec<u8>, String> {
-        let file = File::open(&self.path).map_err(|e| format!("Failed to open EPUB: {e}"))?;
-        let mut archive = ZipArchive::new(BufReader::new(file))
-            .map_err(|e| format!("Failed to read EPUB archive: {e}"))?;
-        read_zip_entry(&mut archive, entry_path)
+        let mut archive = self.archive.lock().unwrap_or_else(|e| e.into_inner());
+        read_zip_entry(&mut archive, &self.lower_index, entry_path)
             .ok_or_else(|| format!("Resource '{entry_path}' not found in EPUB"))
     }
 }
@@ -140,8 +150,11 @@ struct OpfData {
     ncx_path: Option<String>,
 }
 
-fn find_opf_path(archive: &mut ZipArchive<BufReader<File>>) -> Result<String, String> {
-    if let Some(bytes) = read_zip_entry(archive, "META-INF/container.xml") {
+fn find_opf_path(
+    archive: &mut ZipArchive<BufReader<File>>,
+    lower_index: &HashMap<String, usize>,
+) -> Result<String, String> {
+    if let Some(bytes) = read_zip_entry(archive, lower_index, "META-INF/container.xml") {
         let mut reader = Reader::from_reader(bytes.as_slice());
         let mut buf = Vec::new();
         loop {
@@ -592,21 +605,19 @@ fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubBlock> {
     blocks
 }
 
-fn read_zip_entry(archive: &mut ZipArchive<BufReader<File>>, path: &str) -> Option<Vec<u8>> {
-    if let Ok(mut entry) = archive.by_name(path) {
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf).ok()?;
-        return Some(buf);
-    }
-
-    // Case-insensitive fallback for non-conforming EPUBs.
-    let idx = (0..archive.len()).find(|&i| {
-        archive
-            .name_for_index(i)
-            .is_some_and(|r| r.is_ok_and(|name| name.eq_ignore_ascii_case(path)))
-    })?;
-    let mut entry = archive.by_index(idx).ok()?;
-    let mut buf = Vec::new();
+fn read_zip_entry(
+    archive: &mut ZipArchive<BufReader<File>>,
+    lower_index: &HashMap<String, usize>,
+    path: &str,
+) -> Option<Vec<u8>> {
+    let mut entry = if let Ok(e) = archive.by_name(path) {
+        e
+    } else {
+        let &idx = lower_index.get(&path.to_ascii_lowercase())?;
+        archive.by_index(idx).ok()?
+    };
+    let cap = entry.size().min(MAX_PREALLOC_BYTES) as usize;
+    let mut buf = Vec::with_capacity(cap);
     entry.read_to_end(&mut buf).ok()?;
     Some(buf)
 }
