@@ -299,6 +299,7 @@ impl CbzApp {
         &mut self,
         ui: &egui::Ui,
         rect: egui::Rect,
+        zone_w: f32,
         can_prev: bool,
         can_next: bool,
     ) {
@@ -308,9 +309,10 @@ impl CbzApp {
         }
 
         let ctx = ui.ctx();
-        let (ctrl_held, hover_pos, clicked_pos) = ctx.input(|i| {
+        let (ctrl_held, any_down, hover_pos, clicked_pos) = ctx.input(|i| {
             (
                 i.modifiers.ctrl,
+                i.pointer.any_down(),
                 i.pointer.hover_pos(),
                 if i.pointer.primary_clicked() {
                     i.pointer.interact_pos()
@@ -323,12 +325,12 @@ impl CbzApp {
             return;
         }
 
-        // Left 35% and right 35% turn pages/chapters; middle 30% stays neutral.
-        let zone_w = rect.width() * 0.35;
+        let zone_w = zone_w.min(rect.width() * 0.45);
         let on_reader_layer =
             |pos: egui::Pos2| rect.contains(pos) && ctx.layer_id_at(pos) == Some(ui.layer_id());
 
-        if let Some(pos) = hover_pos
+        if !any_down
+            && let Some(pos) = hover_pos
             && on_reader_layer(pos)
         {
             let in_left = can_prev && pos.x <= rect.left() + zone_w;
@@ -620,7 +622,13 @@ impl CbzApp {
             } else {
                 let can_prev = spread > 0 || current > 0;
                 let can_next = spread + 1 < total_spreads || current + 1 < total;
-                self.handle_epub_click_zones(ui, content_rect, can_prev, can_next);
+                let min_zone = (content_rect.width() * 0.08).clamp(40.0, 64.0);
+                let zone_w = if is_illustration {
+                    content_rect.width() * 0.25
+                } else {
+                    side_margin.max(min_zone)
+                };
+                self.handle_epub_click_zones(ui, content_rect, zone_w, can_prev, can_next);
             }
             return;
         }
@@ -790,7 +798,11 @@ impl CbzApp {
                     viewport_rect.bottom(),
                 ),
             );
-            self.handle_epub_click_zones(ui, click_rect, current > 0, current + 1 < total);
+            let col_w_est = max_width.min((viewport_rect.width() - 48.0).max(240.0));
+            let side_margin = ((viewport_rect.width() - col_w_est) * 0.5).max(16.0);
+            let min_zone = (click_rect.width() * 0.08).clamp(40.0, 64.0);
+            let zone_w = side_margin.max(min_zone);
+            self.handle_epub_click_zones(ui, click_rect, zone_w, current > 0, current + 1 < total);
         }
     }
 }
