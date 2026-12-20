@@ -39,13 +39,12 @@ impl PdfDocument {
         let w_pt = w_pt.max(1.0);
         let h_pt = h_pt.max(1.0);
 
-        let mut scale = (target_h as f32 / h_pt).clamp(0.1, 16.0);
-        if w_pt * scale > MAX_TEX_DIM as f32 {
-            scale = MAX_TEX_DIM as f32 / w_pt;
-        }
-        if h_pt * scale > MAX_TEX_DIM as f32 {
-            scale = MAX_TEX_DIM as f32 / h_pt;
-        }
+        let max_scale = 16.0_f32
+            .min(MAX_TEX_DIM as f32 / w_pt)
+            .min(MAX_TEX_DIM as f32 / h_pt);
+        let scale = (target_h as f32 / h_pt).max(0.1).min(max_scale);
+        let max_src_w = (w_pt * max_scale).round().clamp(1.0, MAX_TEX_DIM as f32) as u32;
+        let max_src_h = (h_pt * max_scale).round().clamp(1.0, MAX_TEX_DIM as f32) as u32;
 
         let cache = RenderCache::new();
         let interp = InterpreterSettings::default();
@@ -67,9 +66,8 @@ impl PdfDocument {
             pixels: DecodedPixels::Rgba8(rgba),
             width,
             height,
-            // Report MAX_TEX_DIM so zooming in triggers a crisp vector re-render after ZOOM_SETTLE.
-            src_width: MAX_TEX_DIM,
-            src_height: MAX_TEX_DIM,
+            src_width: max_src_w,
+            src_height: max_src_h,
         })
     }
 }

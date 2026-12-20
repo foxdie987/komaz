@@ -80,7 +80,7 @@ pub const KEYBINDS: &[Keybind] = &[
         action: Action::Open,
         keys: &[egui::Key::O],
         ctrl: true,
-        description: "Open comic archive",
+        description: "Open comic or book",
     },
     Keybind {
         action: Action::ToggleSettings,
@@ -102,9 +102,12 @@ pub fn poll_actions(ctx: &egui::Context, rtl_mode: bool) -> Vec<Action> {
 
     ctx.input(|i| {
         let mut actions = Vec::new();
+        if i.modifiers.alt {
+            return actions;
+        }
 
-        // Arrow keys flip direction in Manga RTL mode.
-        if !i.modifiers.ctrl {
+        // Arrow keys flip direction in Manga RTL mode (yield to focused widgets like sliders).
+        if !i.modifiers.ctrl && !has_widget_focus {
             if i.key_pressed(egui::Key::ArrowRight) {
                 actions.push(if rtl_mode {
                     Action::PrevPage
@@ -123,7 +126,12 @@ pub fn poll_actions(ctx: &egui::Context, rtl_mode: bool) -> Vec<Action> {
 
         for kb in KEYBINDS {
             let pressed = kb.keys.iter().any(|&k| {
-                if has_widget_focus && matches!(k, egui::Key::Space | egui::Key::Backspace) {
+                if has_widget_focus
+                    && matches!(
+                        k,
+                        egui::Key::Space | egui::Key::Backspace | egui::Key::Home | egui::Key::End
+                    )
+                {
                     return false;
                 }
                 i.key_pressed(k)

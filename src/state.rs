@@ -147,7 +147,38 @@ impl AppState {
             return Self::default();
         };
         let mut state: Self = serde_json::from_str(&raw).unwrap_or_default();
-        state.settings.epub_max_width = state.settings.epub_max_width.clamp(800.0, 1500.0);
+        let defaults = AppSettings::default();
+        let sanitize = |val: f32, min: f32, max: f32, fallback: f32| {
+            if val.is_finite() {
+                val.clamp(min, max)
+            } else {
+                fallback
+            }
+        };
+        state.settings.zoom_sensitivity = sanitize(
+            state.settings.zoom_sensitivity,
+            0.25,
+            3.0,
+            defaults.zoom_sensitivity,
+        );
+        state.settings.epub_font_size = sanitize(
+            state.settings.epub_font_size,
+            12.0,
+            36.0,
+            defaults.epub_font_size,
+        );
+        state.settings.epub_line_height = sanitize(
+            state.settings.epub_line_height,
+            1.2,
+            2.2,
+            defaults.epub_line_height,
+        );
+        state.settings.epub_max_width = sanitize(
+            state.settings.epub_max_width,
+            800.0,
+            1500.0,
+            defaults.epub_max_width,
+        );
         if state.settings.resume_mode == ResumeMode::Off {
             if state.last_file.is_some() || state.last_page != 0 || state.last_epub_block != 0 {
                 state.last_file = None;
