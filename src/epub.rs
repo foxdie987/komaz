@@ -187,12 +187,12 @@ fn find_opf_path(
 
 fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
     let mut reader = Reader::from_reader(bytes);
-    reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
 
     let mut title: Option<String> = None;
     let mut author: Option<String> = None;
     let mut current_meta_tag: Option<String> = None;
+    let mut meta_buf = String::new();
     let mut manifest: HashMap<String, String> = HashMap::new();
     let mut spine_ids: Vec<String> = Vec::new();
     let mut nav_path: Option<String> = None;
@@ -204,7 +204,10 @@ fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
             Ok(Event::Start(e)) => {
                 let tag = local_name_lower(&e);
                 match tag.as_str() {
-                    "title" | "creator" => current_meta_tag = Some(tag),
+                    "title" | "creator" => {
+                        current_meta_tag = Some(tag);
+                        meta_buf.clear();
+                    }
                     "item" => {
                         record_manifest_item(
                             &e,
@@ -247,21 +250,28 @@ fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
                     _ => {}
                 }
             }
-            Ok(Event::Text(e)) => {
+            Ok(Event::Text(e)) if current_meta_tag.is_some() => {
+                meta_buf.push_str(&decode_xml_text(e.as_ref()));
+            }
+            Ok(Event::CData(e)) if current_meta_tag.is_some() => {
+                meta_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            Ok(Event::End(e)) => {
                 if let Some(tag) = current_meta_tag.as_deref()
-                    && let Ok(text) = e.unescape()
+                    && e.local_name().as_ref().eq_ignore_ascii_case(tag.as_bytes())
                 {
-                    let val = text.trim();
+                    let val = collapse_ws(&meta_buf).trim().to_string();
                     if !val.is_empty() {
                         match tag {
-                            "title" if title.is_none() => title = Some(val.to_string()),
-                            "creator" if author.is_none() => author = Some(val.to_string()),
+                            "title" if title.is_none() => title = Some(val),
+                            "creator" if author.is_none() => author = Some(val),
                             _ => {}
                         }
                     }
+                    current_meta_tag = None;
+                    meta_buf.clear();
                 }
             }
-            Ok(Event::End(_)) => current_meta_tag = None,
             Ok(Event::Eof) => break,
             Err(e) => return Err(format!("Failed to parse EPUB OPF: {e}")),
             _ => {}
@@ -410,6 +420,7 @@ fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubBlock> {
     let mut heading_level: Option<u8> = None;
     let mut heading_buf = String::new();
 
+    let mut skip_tag: Option<String> = None;
     let mut skip_depth: usize = 0;
     let mut bold_depth: usize = 0;
     let mut italic_depth: usize = 0;
@@ -466,11 +477,17 @@ fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubBlock> {
             Ok(Event::Start(e)) => {
                 let tag = local_name_lower(&e);
                 if skip_depth > 0 {
-                    skip_depth += 1;
+                    if skip_tag.as_deref() == Some("head") && tag == "body" {
+                        skip_tag = None;
+                        skip_depth = 0;
+                    } else if skip_tag.as_deref() == Some(tag.as_str()) {
+                        skip_depth += 1;
+                    }
                 } else if matches!(
                     tag.as_str(),
                     "head" | "script" | "style" | "title" | "rt" | "rp"
                 ) {
+                    skip_tag = Some(tag);
                     skip_depth = 1;
                 } else {
                     match tag.as_str() {
@@ -568,10 +585,18 @@ fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubBlock> {
                 );
             }
             Ok(Event::End(e)) => {
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
                 if skip_depth > 0 {
-                    skip_depth -= 1;
+                    if skip_tag.as_deref() == Some(tag.as_str()) {
+                        skip_depth -= 1;
+                        if skip_depth == 0 {
+                            skip_tag = None;
+                        }
+                    } else if tag == "ruby" && matches!(skip_tag.as_deref(), Some("rt" | "rp")) {
+                        skip_tag = None;
+                        skip_depth = 0;
+                    }
                 } else {
-                    let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
                     match tag.as_str() {
                         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                             if let Some(level) = heading_level.take() {
@@ -791,4 +816,66 @@ fn decode_entity(name: &str) -> Option<String> {
         _ => return None,
     };
     Some(resolved.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html5_void_tags_in_head_do_not_drop_body() {
+        let html = br#"<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="style.css">
+  <title>Chapter 1</title>
+</head>
+<body>
+  <h1>Chapter 1</h1>
+  <p>Hello world.</p>
+</body>
+</html>"#;
+
+        let blocks = parse_xhtml_chapter(html, "OEBPS/ch1.xhtml");
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(&blocks[0], EpubBlock::Heading { level: 1, text } if text == "Chapter 1"));
+        assert!(matches!(
+            &blocks[1],
+            EpubBlock::Paragraph { spans, .. } if spans.len() == 1 && spans[0].text == "Hello world."
+        ));
+    }
+
+    #[test]
+    fn unclosed_head_recovers_on_body_and_ruby_skips_furigana() {
+        let html = r#"<html><head><meta charset="utf-8"><body>
+<p><ruby>東京<rp>(</rp><rt>とうきょう</ruby>へ</p>
+</body></html>"#
+            .as_bytes();
+
+        let blocks = parse_xhtml_chapter(html, "OEBPS/ch1.xhtml");
+        assert_eq!(blocks.len(), 1);
+        let EpubBlock::Paragraph { spans, .. } = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "東京へ");
+    }
+
+    #[test]
+    fn opf_decodes_entities_and_split_metadata() {
+        let opf = br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Arc One &mdash; <!-- note --> Awakening</dc:title>
+    <dc:creator><![CDATA[Jane & Doe]]></dc:creator>
+  </metadata>
+  <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#;
+
+        let data = parse_opf(opf, "OEBPS/content.opf").expect("opf should parse");
+        assert_eq!(data.title.as_deref(), Some("Arc One — Awakening"));
+        assert_eq!(data.author.as_deref(), Some("Jane & Doe"));
+    }
 }
