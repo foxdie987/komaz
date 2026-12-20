@@ -70,49 +70,41 @@ impl EpubBook {
             .ok_or_else(|| format!("Missing OPF package file '{opf_path}'"))?;
         let opf = parse_opf(&opf_bytes, &opf_path)?;
 
-        // Build chapter-path -> TOC label lookup from EPUB 3 nav or EPUB 2 toc.ncx.
+        // Build lowercase chapter-path -> TOC label lookup from EPUB 3 nav and/or EPUB 2 toc.ncx.
         let mut toc_titles = HashMap::new();
+        let mut used_nav_toc = false;
         if let Some(ref nav_path) = opf.nav_path
             && let Some(bytes) = read_zip_entry(&mut archive, &lower_index, nav_path)
         {
             toc_titles = parse_nav_toc(&bytes, nav_path);
+            used_nav_toc = !toc_titles.is_empty();
         }
-        if toc_titles.is_empty()
-            && let Some(ref ncx_path) = opf.ncx_path
+        if let Some(ref ncx_path) = opf.ncx_path
             && let Some(bytes) = read_zip_entry(&mut archive, &lower_index, ncx_path)
         {
-            toc_titles = parse_ncx_toc(&bytes, ncx_path);
+            for (path, label) in parse_ncx_toc(&bytes, ncx_path) {
+                toc_titles.entry(path).or_insert(label);
+            }
         }
 
-        let mut chapters = Vec::new();
-        for (idx, chapter_path) in opf.spine_paths.iter().enumerate() {
-            let Some(bytes) = read_zip_entry(&mut archive, &lower_index, chapter_path) else {
-                continue;
-            };
-            let blocks = parse_xhtml_chapter(&bytes, chapter_path);
-            if blocks.is_empty() {
+        let has_linear = opf.spine_items.iter().any(|item| item.linear);
+        let mut docs = Vec::new();
+        for item in &opf.spine_items {
+            let path_lower = item.path.to_ascii_lowercase();
+            if has_linear && !item.linear && !toc_titles.contains_key(&path_lower) {
                 continue;
             }
-
-            let title = toc_titles
-                .get(chapter_path)
-                .cloned()
-                .or_else(|| {
-                    blocks.iter().find_map(|b| match b {
-                        EpubBlock::Heading { text, .. } if !text.is_empty() => Some(text.clone()),
-                        _ => None,
-                    })
-                })
-                .unwrap_or_else(|| {
-                    if blocks.len() == 1 && matches!(blocks[0], EpubBlock::Image { .. }) {
-                        format!("Illustration {}", idx + 1)
-                    } else {
-                        format!("Chapter {}", chapters.len() + 1)
-                    }
-                });
-
-            chapters.push(EpubChapter { title, blocks });
+            let Some(bytes) = read_zip_entry(&mut archive, &lower_index, &item.path) else {
+                continue;
+            };
+            let blocks = parse_xhtml_chapter(&bytes, &item.path);
+            if !blocks.is_empty() {
+                docs.push((item.path.clone(), blocks));
+            }
         }
+
+        let skip_nav = used_nav_toc.then_some(opf.nav_path.as_deref()).flatten();
+        let chapters = assemble_chapters(docs, &toc_titles, skip_nav);
 
         if chapters.is_empty() {
             return Err("No readable chapters found in this EPUB.".into());
@@ -142,10 +134,15 @@ impl EpubBook {
     }
 }
 
+struct SpineItem {
+    path: String,
+    linear: bool,
+}
+
 struct OpfData {
     title: Option<String>,
     author: Option<String>,
-    spine_paths: Vec<String>,
+    spine_items: Vec<SpineItem>,
     nav_path: Option<String>,
     ncx_path: Option<String>,
 }
@@ -194,7 +191,7 @@ fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
     let mut current_meta_tag: Option<String> = None;
     let mut meta_buf = String::new();
     let mut manifest: HashMap<String, String> = HashMap::new();
-    let mut spine_ids: Vec<String> = Vec::new();
+    let mut spine_refs: Vec<(String, bool)> = Vec::new();
     let mut nav_path: Option<String> = None;
     let mut ncx_path: Option<String> = None;
     let mut spine_toc_id: Option<String> = None;
@@ -224,7 +221,9 @@ fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
                     }
                     "itemref" => {
                         if let Some(idref) = get_attr(&e, "idref") {
-                            spine_ids.push(idref);
+                            let linear = !get_attr(&e, "linear")
+                                .is_some_and(|v| v.eq_ignore_ascii_case("no"));
+                            spine_refs.push((idref, linear));
                         }
                     }
                     _ => {}
@@ -244,7 +243,9 @@ fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
                     }
                     "itemref" => {
                         if let Some(idref) = get_attr(&e, "idref") {
-                            spine_ids.push(idref);
+                            let linear = !get_attr(&e, "linear")
+                                .is_some_and(|v| v.eq_ignore_ascii_case("no"));
+                            spine_refs.push((idref, linear));
                         }
                     }
                     _ => {}
@@ -285,15 +286,20 @@ fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
         ncx_path = manifest.get(&id).cloned();
     }
 
-    let spine_paths = spine_ids
+    let spine_items = spine_refs
         .into_iter()
-        .filter_map(|id| manifest.get(&id).cloned())
+        .filter_map(|(id, linear)| {
+            manifest
+                .get(&id)
+                .cloned()
+                .map(|path| SpineItem { path, linear })
+        })
         .collect();
 
     Ok(OpfData {
         title,
         author,
-        spine_paths,
+        spine_items,
         nav_path,
         ncx_path,
     })
@@ -329,30 +335,147 @@ fn record_manifest_item(
     manifest.insert(id, resolved);
 }
 
+fn assemble_chapters(
+    docs: Vec<(String, Vec<EpubBlock>)>,
+    toc_titles: &HashMap<String, String>,
+    skip_nav_path: Option<&str>,
+) -> Vec<EpubChapter> {
+    let skip_nav_lower = skip_nav_path.map(str::to_ascii_lowercase);
+    let toc_match_count = docs
+        .iter()
+        .filter(|(path, _)| toc_titles.contains_key(&path.to_ascii_lowercase()))
+        .count();
+    let reliable_toc =
+        toc_match_count >= 3 || (toc_match_count > 0 && toc_match_count * 2 >= docs.len());
+
+    let any_headings = docs.iter().any(|(_, blocks)| {
+        blocks
+            .iter()
+            .any(|b| matches!(b, EpubBlock::Heading { text, .. } if !text.is_empty()))
+    });
+    let all_image_only = docs
+        .iter()
+        .all(|(_, blocks)| blocks.iter().all(|b| matches!(b, EpubBlock::Image { .. })));
+
+    let mut chapters: Vec<EpubChapter> = Vec::new();
+    let mut fallback_ch_num: usize = 0;
+    let mut fallback_illus_num: usize = 0;
+
+    for (path, blocks) in docs {
+        if blocks.is_empty() {
+            continue;
+        }
+        let path_lower = path.to_ascii_lowercase();
+        let toc_title = toc_titles.get(&path_lower).cloned();
+
+        // Skip the EPUB 3 navigation document when it is not listed as a chapter itself
+        // (Komaz already renders an interactive Chapters sidebar).
+        if toc_title.is_none()
+            && skip_nav_lower.as_deref() == Some(path_lower.as_str())
+            && reliable_toc
+        {
+            continue;
+        }
+
+        if let Some(title) = toc_title {
+            chapters.push(EpubChapter { title, blocks });
+            continue;
+        }
+
+        let is_image_only = blocks.iter().all(|b| matches!(b, EpubBlock::Image { .. }));
+        let heading = blocks.iter().find_map(|b| match b {
+            EpubBlock::Heading { text, .. } if !text.is_empty() => Some(text.clone()),
+            _ => None,
+        });
+
+        // Merge untitled continuations / illustration inserts into their parent chapter.
+        let should_merge = if reliable_toc {
+            true
+        } else if all_image_only {
+            false
+        } else {
+            is_image_only || (any_headings && heading.is_none())
+        };
+
+        if should_merge && let Some(prev) = chapters.last_mut() {
+            prev.blocks.extend(blocks);
+            continue;
+        }
+
+        let title = heading.unwrap_or_else(|| {
+            if is_image_only {
+                fallback_illus_num += 1;
+                if chapters.is_empty() && fallback_illus_num == 1 {
+                    "Cover".to_string()
+                } else {
+                    format!("Illustration {fallback_illus_num}")
+                }
+            } else {
+                fallback_ch_num += 1;
+                format!("Chapter {fallback_ch_num}")
+            }
+        });
+
+        chapters.push(EpubChapter { title, blocks });
+    }
+
+    chapters
+}
+
 fn parse_nav_toc(bytes: &[u8], nav_path: &str) -> HashMap<String, String> {
     let mut reader = Reader::from_reader(bytes);
     let mut buf = Vec::new();
-    let mut map = HashMap::new();
+    let mut toc_map = HashMap::new();
+    let mut fallback_map = HashMap::new();
+    let mut nav_depth: usize = 0;
+    let mut toc_nav_depth: Option<usize> = None;
     let mut current_href: Option<String> = None;
     let mut current_label = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if local_name_lower(&e) == "a" => {
-                if let Some(href) = get_attr(&e, "href") {
-                    current_href = Some(resolve_relative_path(nav_path, &href));
+            Ok(Event::Start(e)) => {
+                let tag = local_name_lower(&e);
+                if tag == "nav" {
+                    nav_depth += 1;
+                    if toc_nav_depth.is_none()
+                        && get_attr(&e, "type").is_some_and(|v| {
+                            v.split_whitespace().any(|t| t.eq_ignore_ascii_case("toc"))
+                        })
+                    {
+                        toc_nav_depth = Some(nav_depth);
+                    }
+                } else if tag == "a"
+                    && let Some(href) = get_attr(&e, "href")
+                {
+                    current_href =
+                        Some(resolve_relative_path(nav_path, &href).to_ascii_lowercase());
                     current_label.clear();
                 }
             }
             Ok(Event::Text(e)) if current_href.is_some() => {
                 current_label.push_str(&decode_xml_text(e.as_ref()));
             }
-            Ok(Event::End(e)) if e.local_name().as_ref().eq_ignore_ascii_case(b"a") => {
-                if let Some(href) = current_href.take() {
-                    let clean = collapse_ws(&current_label).trim().to_string();
-                    if !clean.is_empty() {
-                        map.entry(href).or_insert(clean);
+            Ok(Event::CData(e)) if current_href.is_some() => {
+                current_label.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            Ok(Event::End(e)) => {
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                if tag == "a" {
+                    if let Some(href) = current_href.take() {
+                        let clean = collapse_ws(&current_label).trim().to_string();
+                        if !clean.is_empty() {
+                            if toc_nav_depth.is_some() {
+                                toc_map.entry(href.clone()).or_insert_with(|| clean.clone());
+                            }
+                            fallback_map.entry(href).or_insert(clean);
+                        }
                     }
+                } else if tag == "nav" {
+                    if toc_nav_depth == Some(nav_depth) {
+                        toc_nav_depth = None;
+                    }
+                    nav_depth = nav_depth.saturating_sub(1);
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -360,7 +483,12 @@ fn parse_nav_toc(bytes: &[u8], nav_path: &str) -> HashMap<String, String> {
         }
         buf.clear();
     }
-    map
+
+    if !toc_map.is_empty() {
+        toc_map
+    } else {
+        fallback_map
+    }
 }
 
 fn parse_ncx_toc(bytes: &[u8], ncx_path: &str) -> HashMap<String, String> {
@@ -382,7 +510,7 @@ fn parse_ncx_toc(bytes: &[u8], ncx_path: &str) -> HashMap<String, String> {
                 {
                     let label = collapse_ws(&pending_label).trim().to_string();
                     if !label.is_empty() {
-                        map.entry(resolve_relative_path(ncx_path, &src))
+                        map.entry(resolve_relative_path(ncx_path, &src).to_ascii_lowercase())
                             .or_insert(label);
                     }
                 }
@@ -391,13 +519,16 @@ fn parse_ncx_toc(bytes: &[u8], ncx_path: &str) -> HashMap<String, String> {
                 if let Some(src) = get_attr(&e, "src") {
                     let label = collapse_ws(&pending_label).trim().to_string();
                     if !label.is_empty() {
-                        map.entry(resolve_relative_path(ncx_path, &src))
+                        map.entry(resolve_relative_path(ncx_path, &src).to_ascii_lowercase())
                             .or_insert(label);
                     }
                 }
             }
             Ok(Event::Text(e)) if in_text => {
                 pending_label.push_str(&decode_xml_text(e.as_ref()));
+            }
+            Ok(Event::CData(e)) if in_text => {
+                pending_label.push_str(&String::from_utf8_lossy(e.as_ref()));
             }
             Ok(Event::End(e)) if e.local_name().as_ref().eq_ignore_ascii_case(b"text") => {
                 in_text = false;
@@ -877,5 +1008,93 @@ mod tests {
         let data = parse_opf(opf, "OEBPS/content.opf").expect("opf should parse");
         assert_eq!(data.title.as_deref(), Some("Arc One — Awakening"));
         assert_eq!(data.author.as_deref(), Some("Jane & Doe"));
+    }
+
+    #[test]
+    fn mid_chapter_inserts_and_continuations_merge_into_parent_chapter() {
+        let img = |p: &str| {
+            vec![EpubBlock::Image {
+                path: p.to_string(),
+            }]
+        };
+        let para = |t: &str| {
+            vec![EpubBlock::Paragraph {
+                spans: vec![TextSpan {
+                    text: t.to_string(),
+                    bold: false,
+                    italic: false,
+                }],
+                blockquote: false,
+            }]
+        };
+
+        let docs = vec![
+            ("Text/cover.xhtml".into(), img("Images/Cover.jpg")),
+            ("Text/frontmatter5.xhtml".into(), img("Images/FM5.jpg")),
+            (
+                "Text/toc.xhtml".into(),
+                vec![EpubBlock::Heading {
+                    level: 1,
+                    text: "Table of Contents".into(),
+                }],
+            ),
+            ("Text/chapter1.xhtml".into(), para("Ch 1")),
+            ("Text/chapter2.xhtml".into(), para("Ch 2 part A")),
+            ("Text/insert1.xhtml".into(), img("Images/Insert1.jpg")),
+            ("Text/chapter2_1.xhtml".into(), para("Ch 2 part B")),
+            ("Text/chapter3.xhtml".into(), para("Ch 3")),
+            ("Text/frontmatter1.xhtml".into(), img("Images/FM1.jpg")),
+            ("Text/frontmatter2.xhtml".into(), img("Images/FM2.jpg")),
+        ];
+
+        let toc = HashMap::from([
+            ("text/cover.xhtml".into(), "Cover".into()),
+            ("text/chapter1.xhtml".into(), "Chapter 1: Maomao".into()),
+            (
+                "text/chapter2.xhtml".into(),
+                "Chapter 2: The Two Consorts".into(),
+            ),
+            ("text/chapter3.xhtml".into(), "Chapter 3: Jinshi".into()),
+            (
+                "text/frontmatter1.xhtml".into(),
+                "Color Illustrations".into(),
+            ),
+        ]);
+
+        let chapters = assemble_chapters(docs, &toc, Some("Text/toc.xhtml"));
+        let titles: Vec<&str> = chapters.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Cover",
+                "Chapter 1: Maomao",
+                "Chapter 2: The Two Consorts",
+                "Chapter 3: Jinshi",
+                "Color Illustrations",
+            ]
+        );
+        assert_eq!(chapters[0].blocks.len(), 2);
+        assert_eq!(chapters[2].blocks.len(), 3);
+        assert_eq!(chapters[4].blocks.len(), 2);
+    }
+
+    #[test]
+    fn nav_toc_prefers_toc_section_over_landmarks() {
+        let nav = br#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <nav epub:type="landmarks">
+    <ol><li><a href="chapter1.xhtml">Start Reading</a></li></ol>
+  </nav>
+  <nav epub:type="toc">
+    <ol><li><a href="Chapter1.xhtml#top">Chapter 1: Maomao</a></li></ol>
+  </nav>
+</body>
+</html>"#;
+
+        let map = parse_nav_toc(nav, "Text/toc.xhtml");
+        assert_eq!(
+            map.get("text/chapter1.xhtml").map(String::as_str),
+            Some("Chapter 1: Maomao")
+        );
     }
 }
