@@ -34,6 +34,13 @@ enum SpreadMode {
     Double,
 }
 
+#[derive(Clone)]
+pub(super) struct ResumeTarget {
+    pub path: PathBuf,
+    pub page: usize,
+    pub epub_block: usize,
+}
+
 pub struct CbzApp {
     loader: PageLoader,
     generation: u64,
@@ -58,12 +65,16 @@ pub struct CbzApp {
     pending_uploads: HashMap<usize, PendingUpload>,
     page_errors: HashMap<usize, String>,
     pending_resume_page: Option<usize>,
-    resume_target: Option<(PathBuf, usize)>,
+    pending_resume_block: Option<usize>,
+    resume_target: Option<ResumeTarget>,
     epub_book: Option<EpubBook>,
     epub_textures: HashMap<String, Option<egui::TextureHandle>>,
     show_toc: bool,
     epub_scroll_to_top: bool,
     epub_spread: usize,
+    epub_current_block: usize,
+    pending_epub_block: Option<usize>,
+    epub_pending_scroll_y: Option<f32>,
     epub_jump_to_last_spread: bool,
     epub_layout_cache: Option<EpubPageLayout>,
     logo_texture: Option<egui::TextureHandle>,
@@ -76,7 +87,11 @@ impl CbzApp {
         let logo_texture = load_logo_texture(&ctx);
         let state = AppState::load();
         let resume_mode = state.settings.resume_mode;
-        let resume_target = state.last_file.map(|path| (path, state.last_page));
+        let resume_target = state.last_file.map(|path| ResumeTarget {
+            path,
+            page: state.last_page,
+            epub_block: state.last_epub_block,
+        });
 
         let mut cjk_fonts_loaded = false;
         let startup_needs_cjk = initial_file
@@ -84,7 +99,7 @@ impl CbzApp {
             .is_some_and(|p| fonts::has_cjk_chars(&p.to_string_lossy()))
             || resume_target
                 .as_ref()
-                .is_some_and(|(p, _)| fonts::has_cjk_chars(&p.to_string_lossy()));
+                .is_some_and(|t| fonts::has_cjk_chars(&t.path.to_string_lossy()));
         if startup_needs_cjk {
             fonts::ensure_cjk_fallback_font(&ctx, &mut cjk_fonts_loaded);
         }
@@ -99,6 +114,7 @@ impl CbzApp {
             total_pages: 0,
             current_page: 0,
             pending_resume_page: None,
+            pending_resume_block: None,
             resume_target: None,
             spread_mode: SpreadMode::Single,
             rtl_mode: false,
@@ -122,16 +138,21 @@ impl CbzApp {
             show_toc: false,
             epub_scroll_to_top: false,
             epub_spread: 0,
+            epub_current_block: 0,
+            pending_epub_block: None,
+            epub_pending_scroll_y: None,
             epub_jump_to_last_spread: false,
             epub_layout_cache: None,
         };
 
         if let Some(path) = initial_file {
             app.open_file(path);
-        } else if let Some((path, page)) = resume_target {
+        } else if let Some(target) = resume_target {
             match resume_mode {
-                ResumeMode::Auto => app.open_file_at(path, page),
-                ResumeMode::Prompt => app.resume_target = Some((path, page)),
+                ResumeMode::Auto => {
+                    app.open_file_at(target.path, target.page, target.epub_block);
+                }
+                ResumeMode::Prompt => app.resume_target = Some(target),
                 ResumeMode::Off => {}
             }
         }
@@ -139,10 +160,10 @@ impl CbzApp {
     }
 
     fn open_file(&mut self, path: PathBuf) {
-        self.open_file_at(path, 0);
+        self.open_file_at(path, 0, 0);
     }
 
-    fn open_file_at(&mut self, path: PathBuf, start_page: usize) {
+    pub(super) fn open_file_at(&mut self, path: PathBuf, start_page: usize, start_block: usize) {
         self.generation = self.generation.wrapping_add(1);
         self.textures.clear();
         self.pending_uploads.clear();
@@ -152,16 +173,15 @@ impl CbzApp {
         self.current_page = 0;
         self.clear_view_transform();
         self.pending_resume_page = Some(start_page);
+        self.pending_resume_block = Some(start_block);
         self.status_msg = Some(format!("Loading {}...", path.display()));
         self.loader.open(self.generation, path);
         self.epub_book = None;
         self.epub_textures.clear();
         self.show_toc = false;
-        self.epub_scroll_to_top = false;
         self.nav_times.clear();
-        self.epub_spread = 0;
-        self.epub_jump_to_last_spread = false;
-        self.epub_layout_cache = None;
+        self.reset_epub_layout();
+        self.epub_scroll_to_top = false;
     }
 
     fn pick_file(&mut self) {
@@ -207,16 +227,35 @@ impl CbzApp {
             && self.epub_layout_cache.is_some()
     }
 
-    pub(super) fn reset_epub_layout(&mut self) {
+    fn reset_epub_layout(&mut self) {
         self.epub_spread = 0;
+        self.epub_current_block = 0;
+        self.pending_epub_block = None;
+        self.epub_pending_scroll_y = None;
         self.epub_jump_to_last_spread = false;
         self.epub_layout_cache = None;
         self.epub_scroll_to_top = true;
     }
 
+    pub(super) fn relayout_epub_anchored(&mut self) {
+        let anchor = self.epub_anchor_block();
+        self.epub_spread = 0;
+        self.epub_jump_to_last_spread = false;
+        self.epub_layout_cache = None;
+        self.epub_pending_scroll_y = None;
+        self.epub_current_block = anchor;
+        if anchor > 0 {
+            self.pending_epub_block = Some(anchor);
+            self.epub_scroll_to_top = false;
+        } else {
+            self.pending_epub_block = None;
+            self.epub_scroll_to_top = true;
+        }
+    }
+
     fn toggle_epub_columns(&mut self) {
         self.settings.epub_columns = self.settings.epub_columns.toggle();
-        self.reset_epub_layout();
+        self.relayout_epub_anchored();
         self.save_state();
     }
 
@@ -279,11 +318,14 @@ impl CbzApp {
             return;
         }
         let target = chapter.min(self.total_pages - 1);
+        self.pending_epub_block = None;
+        self.epub_pending_scroll_y = None;
         if target != self.current_page {
             self.current_page = target;
             self.epub_textures.clear();
             self.epub_scroll_to_top = true;
             self.epub_spread = 0;
+            self.epub_current_block = 0;
             self.epub_jump_to_last_spread = jump_to_end;
             self.epub_layout_cache = None;
             self.save_state();
@@ -292,6 +334,7 @@ impl CbzApp {
             self.epub_jump_to_last_spread = self.epub_layout_cache.is_none();
         } else {
             self.epub_spread = 0;
+            self.epub_current_block = 0;
             self.epub_jump_to_last_spread = false;
             self.epub_scroll_to_top = true;
         }
@@ -568,6 +611,7 @@ impl CbzApp {
                     self.resume_target = None;
                     self.total_pages = total_pages;
                     let start_page = self.pending_resume_page.take().unwrap_or(0);
+                    self.pending_resume_block = None;
                     self.current_page = self.normalize_page(start_page);
                     self.status_msg = None;
                     self.sync_cache();
@@ -614,6 +658,7 @@ impl CbzApp {
                 }
                 WorkerEvent::OpenError { message, .. } => {
                     self.pending_resume_page = None;
+                    self.pending_resume_block = None;
                     self.status_msg = Some(message);
                 }
                 WorkerEvent::PageError { index, message, .. } => {
@@ -641,9 +686,27 @@ impl CbzApp {
                     self.total_pages = book.chapters.len();
                     self.epub_book = Some(*book);
                     self.epub_textures.clear();
+
                     let start_ch = self.pending_resume_page.take().unwrap_or(0);
-                    self.current_page = self.normalize_page(start_ch);
+                    let start_block = self.pending_resume_block.take().unwrap_or(0);
+                    let target_ch = self.normalize_page(start_ch);
+                    let clamped_block = if target_ch == start_ch {
+                        self.epub_book
+                            .as_ref()
+                            .and_then(|b| b.chapters.get(target_ch))
+                            .map(|ch| start_block.min(ch.blocks.len().saturating_sub(1)))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+
+                    self.current_page = target_ch;
                     self.reset_epub_layout();
+                    self.epub_current_block = clamped_block;
+                    if clamped_block > 0 {
+                        self.pending_epub_block = Some(clamped_block);
+                        self.epub_scroll_to_top = false;
+                    }
                     self.status_msg = None;
                     self.save_state();
                 }
@@ -794,20 +857,27 @@ impl CbzApp {
     }
 
     pub(super) fn save_state(&self) {
-        let (last_file, last_page) = if self.settings.resume_mode == ResumeMode::Off {
-            (None, 0)
-        } else if let Some(ref file) = self.current_file {
-            (Some(file.clone()), self.current_page)
-        } else if let Some((ref file, page)) = self.resume_target {
-            (Some(file.clone()), page)
-        } else {
-            (None, 0)
-        };
+        let (last_file, last_page, last_epub_block) =
+            if self.settings.resume_mode == ResumeMode::Off {
+                (None, 0, 0)
+            } else if let Some(ref file) = self.current_file {
+                let block = if self.is_epub_mode() {
+                    self.epub_anchor_block()
+                } else {
+                    0
+                };
+                (Some(file.clone()), self.current_page, block)
+            } else if let Some(ref target) = self.resume_target {
+                (Some(target.path.clone()), target.page, target.epub_block)
+            } else {
+                (None, 0, 0)
+            };
 
         let state = AppState {
             settings: self.settings.clone(),
             last_file,
             last_page,
+            last_epub_block,
         };
         state.save();
     }

@@ -28,6 +28,13 @@ impl EpubSpread {
         }
     }
 
+    fn last_block(&self) -> Option<usize> {
+        match self {
+            Self::TwoColumn { left, right } => right.last().or_else(|| left.last()).copied(),
+            Self::Illustration { block_idx } => Some(*block_idx),
+        }
+    }
+
     fn contains_block(&self, target: usize) -> bool {
         match self {
             Self::TwoColumn { left, right } => left.contains(&target) || right.contains(&target),
@@ -55,6 +62,22 @@ impl CbzApp {
             .as_ref()
             .map(|c| c.spreads.len().max(1))
             .unwrap_or(1)
+    }
+
+    pub(super) fn epub_anchor_block(&self) -> usize {
+        if let Some(pending) = self.pending_epub_block {
+            return pending;
+        }
+        if let Some(block) = self
+            .epub_layout_cache
+            .as_ref()
+            .filter(|c| c.generation == self.generation && c.chapter == self.current_page)
+            .and_then(|c| c.spreads.get(self.epub_spread))
+            .and_then(EpubSpread::first_block)
+        {
+            return block;
+        }
+        self.epub_current_block
     }
 
     fn ensure_epub_chapter_images(&mut self, ctx: &egui::Context) {
@@ -167,16 +190,27 @@ impl CbzApp {
         });
 
         if cache_valid {
+            if let Some(target) = self.pending_epub_block.take()
+                && !self.epub_jump_to_last_spread
+                && let Some(cache) = self.epub_layout_cache.as_ref()
+            {
+                self.epub_spread = spread_index_for_block(&cache.spreads, target);
+            }
             return;
         }
 
-        // Preserve the user's current block across relayouts (resize, font change, TOC toggle).
+        // Preserve a resumed/switched block first, then the current spread's first block.
         let anchor_block = self
-            .epub_layout_cache
-            .as_ref()
-            .filter(|c| c.generation == self.generation && c.chapter == self.current_page)
-            .and_then(|c| c.spreads.get(self.epub_spread))
-            .and_then(EpubSpread::first_block);
+            .pending_epub_block
+            .take()
+            .or_else(|| {
+                self.epub_layout_cache
+                    .as_ref()
+                    .filter(|c| c.generation == self.generation && c.chapter == self.current_page)
+                    .and_then(|c| c.spreads.get(self.epub_spread))
+                    .and_then(EpubSpread::first_block)
+            })
+            .or_else(|| (self.epub_current_block > 0).then_some(self.epub_current_block));
 
         let mut spreads: Vec<EpubSpread> = Vec::new();
         if let Some(book) = self.epub_book.as_ref()
@@ -243,16 +277,8 @@ impl CbzApp {
 
         if let Some(anchor) = anchor_block
             && !self.epub_jump_to_last_spread
-            && let Some(new_spread) = spreads
-                .iter()
-                .position(|s| s.contains_block(anchor))
-                .or_else(|| {
-                    spreads
-                        .iter()
-                        .position(|s| s.first_block().is_some_and(|b| b >= anchor))
-                })
         {
-            self.epub_spread = new_spread;
+            self.epub_spread = spread_index_for_block(&spreads, anchor);
         }
 
         self.epub_layout_cache = Some(EpubPageLayout {
@@ -293,6 +319,8 @@ impl CbzApp {
         let bottom_clearance = if dock_slider { 20.0 } else { 84.0 };
 
         if use_two_col {
+            self.epub_pending_scroll_y = None;
+
             let total_w = max_width.min((avail_w - 48.0).max(320.0));
             let side_margin = ((avail_w - total_w) * 0.5).max(16.0);
             let col_gap = 48.0_f32;
@@ -313,6 +341,14 @@ impl CbzApp {
                 self.epub_spread = self.epub_spread.min(total_spreads.saturating_sub(1));
             }
             let spread = self.epub_spread;
+            if let Some(block) = self
+                .epub_layout_cache
+                .as_ref()
+                .and_then(|c| c.spreads.get(spread))
+                .and_then(EpubSpread::first_block)
+            {
+                self.epub_current_block = block;
+            }
             let reset_col_scroll = self
                 .epub_layout_cache
                 .as_ref()
@@ -495,25 +531,69 @@ impl CbzApp {
             return;
         }
 
-        // Clear 2-column layout state when in 1-column scroll or narrow-window fallback
-        // so keyboard navigation turns chapters cleanly instead of stepping invisible spreads.
+        // Preserve reading anchor when falling back from 2-column to 1-column scroll on narrow windows.
         if self.epub_layout_cache.is_some() || self.epub_spread != 0 {
+            let anchor = self.epub_anchor_block();
             self.epub_layout_cache = None;
             self.epub_spread = 0;
             self.epub_jump_to_last_spread = false;
+            self.epub_current_block = anchor;
+            if self.pending_epub_block.is_none() && anchor > 0 {
+                self.pending_epub_block = Some(anchor);
+            }
         }
 
         // 1-Column continuous scroll mode
-        let mut nav_target: Option<usize> = None;
+        let restored_block = self.pending_epub_block.take();
+        let settle_scroll_y = self.epub_pending_scroll_y.take();
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("epub_scroll")
             .auto_shrink([false, false]);
-        if self.epub_scroll_to_top {
+
+        if let Some(target_block) = restored_block {
+            let est_y = if target_block == 0 {
+                0.0
+            } else {
+                let est_col_w = max_width.min((avail_w - 64.0).max(240.0));
+                let max_img_h = (ui.ctx().content_rect().height() * 0.85).max(300.0);
+                self.epub_book
+                    .as_ref()
+                    .and_then(|b| b.chapters.get(current))
+                    .map(|chapter| {
+                        let clamped = target_block.min(chapter.blocks.len().saturating_sub(1));
+                        let mut y = 32.0_f32;
+                        for block in &chapter.blocks[..clamped] {
+                            y += measure_epub_block_height(
+                                ui,
+                                block,
+                                &self.epub_textures,
+                                est_col_w,
+                                max_img_h,
+                                style,
+                            );
+                        }
+                        (y - 12.0).max(0.0)
+                    })
+                    .unwrap_or(0.0)
+            };
+            scroll = scroll.vertical_scroll_offset(est_y);
+            self.epub_scroll_to_top = false;
+        } else if let Some(y) = settle_scroll_y {
+            scroll = scroll.vertical_scroll_offset(y);
+            self.epub_scroll_to_top = false;
+        } else if self.epub_scroll_to_top {
             scroll = scroll.vertical_scroll_offset(0.0);
             self.epub_scroll_to_top = false;
         }
 
-        scroll.show(ui, |ui| {
+        let mut nav_target: Option<usize> = None;
+        let mut measured_target_y: Option<f32> = None;
+        let mut first_visible_block: Option<usize> = None;
+        let mut chapter_block_count: usize = 0;
+
+        let scroll_out = scroll.show(ui, |ui| {
+            let scroll_origin_y = ui.cursor().top();
+            let viewport_top = ui.clip_rect().top();
             let inner_avail_w = ui.available_width();
             let col_w = max_width.min((inner_avail_w - 48.0).max(240.0));
             let side_margin = ((inner_avail_w - col_w) * 0.5).max(16.0);
@@ -535,8 +615,19 @@ impl CbzApp {
                         let Some(chapter) = book.chapters.get(current) else {
                             return;
                         };
+                        chapter_block_count = chapter.blocks.len();
+                        let clamped_target =
+                            restored_block.map(|t| t.min(chapter.blocks.len().saturating_sub(1)));
 
-                        for block in &chapter.blocks {
+                        for (idx, block) in chapter.blocks.iter().enumerate() {
+                            let top_y = ui.cursor().top();
+                            if clamped_target == Some(idx) {
+                                measured_target_y = Some(if idx == 0 {
+                                    0.0
+                                } else {
+                                    (top_y - scroll_origin_y - 12.0).max(0.0)
+                                });
+                            }
                             draw_epub_block(
                                 ui,
                                 block,
@@ -545,6 +636,13 @@ impl CbzApp {
                                 max_img_h,
                                 style,
                             );
+                            let bot_y = ui.cursor().top();
+                            if first_visible_block.is_none()
+                                && bot_y > top_y
+                                && (top_y >= viewport_top - 8.0 || bot_y >= viewport_top + 20.0)
+                            {
+                                first_visible_block = Some(idx);
+                            }
                         }
 
                         ui.add_space(28.0);
@@ -570,10 +668,36 @@ impl CbzApp {
             ui.add_space(bottom_clearance + 16.0);
         });
 
+        if let Some(target_block) = restored_block {
+            let clamped = target_block.min(chapter_block_count.saturating_sub(1));
+            self.epub_current_block = clamped;
+            if let Some(exact_y) = measured_target_y
+                && (scroll_out.state.clamped_offset().y - exact_y).abs() > 4.0
+            {
+                self.epub_pending_scroll_y = Some(exact_y);
+                ctx.request_repaint();
+            }
+        } else if settle_scroll_y.is_none() && chapter_block_count > 0 {
+            self.epub_current_block =
+                first_visible_block.unwrap_or(chapter_block_count.saturating_sub(1));
+        }
+
         if let Some(target) = nav_target {
             self.go_to_page(target);
         }
     }
+}
+
+fn spread_index_for_block(spreads: &[EpubSpread], target: usize) -> usize {
+    spreads
+        .iter()
+        .position(|s| s.contains_block(target))
+        .or_else(|| {
+            spreads
+                .iter()
+                .position(|s| s.last_block().is_some_and(|b| b >= target))
+        })
+        .unwrap_or_else(|| spreads.len().saturating_sub(1))
 }
 
 fn is_feature_illustration(

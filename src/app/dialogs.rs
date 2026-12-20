@@ -149,7 +149,7 @@ impl CbzApp {
                                         "2 Columns",
                                     );
                                     if self.settings.epub_columns != prev {
-                                        self.reset_epub_layout();
+                                        self.relayout_epub_anchored();
                                     }
                                 });
                                 ui.end_row();
@@ -174,7 +174,7 @@ impl CbzApp {
                         let prev_cols = self.settings.epub_columns;
                         self.settings = AppSettings::default();
                         if self.settings.epub_columns != prev_cols {
-                            self.reset_epub_layout();
+                            self.relayout_epub_anchored();
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

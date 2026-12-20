@@ -127,6 +127,7 @@ pub struct AppState {
     pub settings: AppSettings,
     pub last_file: Option<PathBuf>,
     pub last_page: usize,
+    pub last_epub_block: usize,
 }
 
 impl AppState {
@@ -148,9 +149,10 @@ impl AppState {
         let mut state: Self = serde_json::from_str(&raw).unwrap_or_default();
         state.settings.epub_max_width = state.settings.epub_max_width.clamp(800.0, 1500.0);
         if state.settings.resume_mode == ResumeMode::Off {
-            if state.last_file.is_some() || state.last_page != 0 {
+            if state.last_file.is_some() || state.last_page != 0 || state.last_epub_block != 0 {
                 state.last_file = None;
                 state.last_page = 0;
+                state.last_epub_block = 0;
                 state.save();
             }
         } else if let Some(ref file) = state.last_file
@@ -158,6 +160,7 @@ impl AppState {
         {
             state.last_file = None;
             state.last_page = 0;
+            state.last_epub_block = 0;
             state.save();
         }
         state

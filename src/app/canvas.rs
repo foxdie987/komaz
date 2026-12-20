@@ -32,29 +32,33 @@ impl CbzApp {
 
                 if self.status_msg.is_none()
                     && self.settings.resume_mode != ResumeMode::Off
-                    && let Some((path, page)) = self.resume_target.clone()
+                    && let Some(target) = self.resume_target.clone()
                 {
-                    let name = path
+                    let is_book = crate::epub::is_epub(&target.path);
+                    let name = target
+                        .path
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .unwrap_or("last comic");
+                        .unwrap_or(if is_book { "last book" } else { "last comic" });
+                    let location = if is_book {
+                        format!("Ch. {}", target.page + 1)
+                    } else {
+                        format!("Page {}", target.page + 1)
+                    };
 
                     ui.add_space(16.0);
                     let btn = egui::Button::new(
-                        egui::RichText::new(format!(
-                            "Continue reading: {name} (Page {})",
-                            page + 1
-                        ))
-                        .size(15.0),
+                        egui::RichText::new(format!("Continue reading: {name} ({location})"))
+                            .size(15.0),
                     )
                     .min_size(egui::vec2(0.0, 34.0));
 
                     if ui
                         .add(btn)
-                        .on_hover_text(path.display().to_string())
+                        .on_hover_text(target.path.display().to_string())
                         .clicked()
                     {
-                        self.open_file_at(path, page);
+                        self.open_file_at(target.path, target.page, target.epub_block);
                     }
                 }
             });
