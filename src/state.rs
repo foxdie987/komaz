@@ -40,7 +40,7 @@ impl ReaderTheme {
                 egui::Color32::from_rgb(35, 24, 20),
             ),
             Self::Light => (
-                egui::Color32::from_rgb(250, 250, 250),
+                egui::Color32::from_rgb(244, 243, 242), // #f4f3f2
                 egui::Color32::from_rgb(36, 41, 47),
                 egui::Color32::from_rgb(15, 18, 22),
             ),
