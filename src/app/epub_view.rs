@@ -371,9 +371,16 @@ impl CbzApp {
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
         let use_two_col = self.settings.epub_columns == EpubColumns::Double && avail_w >= 640.0;
+        let show_nav_buttons = self.settings.page_nav_mode == PageNavMode::ArrowButtons;
         let dock_slider = self.show_hud && self.settings.always_show_slider && self.total_pages > 0;
-        // Keep chapter/page buttons clear of the floating bottom slider hover zone.
-        let bottom_clearance = if dock_slider { 20.0 } else { 84.0 };
+        // Reserve extra clearance only when Arrow Buttons are shown above a floating bottom slider.
+        let bottom_clearance = if !show_nav_buttons {
+            12.0
+        } else if dock_slider {
+            20.0
+        } else {
+            84.0
+        };
 
         if use_two_col {
             self.epub_pending_scroll_y = None;
@@ -382,8 +389,8 @@ impl CbzApp {
             let side_margin = ((avail_w - total_w) * 0.5).max(16.0);
             let col_gap = 48.0_f32;
             let top_pad = 24.0_f32;
-            let footer_gap = 12.0_f32;
-            let footer_h = 32.0_f32;
+            let footer_gap = if show_nav_buttons { 12.0 } else { 8.0 };
+            let footer_h = if show_nav_buttons { 32.0 } else { 22.0 };
             let col_w = ((total_w - col_gap) * 0.5).max(200.0);
             let col_h = (avail_h - top_pad - footer_gap - footer_h - bottom_clearance).max(200.0);
             let max_img_h = (col_h * 0.92).max(200.0);
@@ -419,7 +426,6 @@ impl CbzApp {
             }
             let mut nav_cmd: Option<NavCmd> = None;
 
-            let show_nav_buttons = self.settings.page_nav_mode == PageNavMode::ArrowButtons;
             let content_rect = egui::Rect::from_min_size(
                 egui::pos2(ui.max_rect().left(), ui.cursor().top()),
                 egui::vec2(avail_w, top_pad + col_h),
@@ -633,7 +639,6 @@ impl CbzApp {
 
         // 1-Column continuous scroll mode
         let viewport_rect = ui.max_rect();
-        let show_nav_buttons = self.settings.page_nav_mode == PageNavMode::ArrowButtons;
         let restored_block = self.pending_epub_block.take();
         let settle_scroll_y = self.epub_pending_scroll_y.take();
         let mut scroll = egui::ScrollArea::vertical()
