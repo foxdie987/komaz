@@ -1,7 +1,7 @@
 use super::CbzApp;
 use crate::decode::{self, DecodedPixels, MAX_TEX_DIM};
 use crate::epub::{EpubBlock, TextSpan};
-use crate::state::EpubColumns;
+use crate::state::{EpubColumns, PageNavMode};
 use fast_image_resize::Resizer;
 use std::collections::{HashMap, HashSet};
 
@@ -295,6 +295,63 @@ impl CbzApp {
         });
     }
 
+    fn handle_epub_click_zones(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        can_prev: bool,
+        can_next: bool,
+    ) {
+        if (!can_prev && !can_next) || self.show_about || self.show_settings || self.dragging_slider
+        {
+            return;
+        }
+
+        let ctx = ui.ctx();
+        let (ctrl_held, hover_pos, clicked_pos) = ctx.input(|i| {
+            (
+                i.modifiers.ctrl,
+                i.pointer.hover_pos(),
+                if i.pointer.primary_clicked() {
+                    i.pointer.interact_pos()
+                } else {
+                    None
+                },
+            )
+        });
+        if ctrl_held {
+            return;
+        }
+
+        // Left 35% and right 35% turn pages/chapters; middle 30% stays neutral.
+        let zone_w = rect.width() * 0.35;
+        let on_reader_layer =
+            |pos: egui::Pos2| rect.contains(pos) && ctx.layer_id_at(pos) == Some(ui.layer_id());
+
+        if let Some(pos) = hover_pos
+            && on_reader_layer(pos)
+        {
+            let in_left = can_prev && pos.x <= rect.left() + zone_w;
+            let in_right = can_next && pos.x >= rect.right() - zone_w;
+            if in_left || in_right {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+
+        if let Some(pos) = clicked_pos
+            && on_reader_layer(pos)
+        {
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            if can_prev && pos.x <= rect.left() + zone_w {
+                self.prev_page();
+            } else if can_next && pos.x >= rect.right() - zone_w {
+                self.next_page();
+            }
+        }
+    }
+
     pub(super) fn draw_epub_reader(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.ensure_epub_chapter_images(&ctx);
@@ -361,6 +418,12 @@ impl CbzApp {
                 NextChapter,
             }
             let mut nav_cmd: Option<NavCmd> = None;
+
+            let show_nav_buttons = self.settings.page_nav_mode == PageNavMode::ArrowButtons;
+            let content_rect = egui::Rect::from_min_size(
+                egui::pos2(ui.max_rect().left(), ui.cursor().top()),
+                egui::vec2(avail_w, top_pad + col_h),
+            );
 
             ui.add_space(top_pad);
 
@@ -462,7 +525,7 @@ impl CbzApp {
                 cache.last_rendered_spread = Some(spread);
             }
 
-            // Footer navigation bar (keeps consistent alignment across text and illustration spreads)
+            // Footer bar (shows Prev/Next buttons only in ArrowButtons mode; always shows progress)
             ui.add_space(footer_gap);
             ui.horizontal(|ui| {
                 ui.add_space(side_margin);
@@ -470,42 +533,61 @@ impl CbzApp {
                     egui::vec2(total_w, footer_h),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        if spread > 0 {
-                            if ui.button("← Previous Page").clicked() {
-                                nav_cmd = Some(NavCmd::PrevSpread);
-                            }
-                        } else if current > 0 && ui.button("← Previous Chapter").clicked() {
-                            nav_cmd = Some(NavCmd::PrevChapter);
-                        }
+                        let footer_label = if is_illustration {
+                            format!(
+                                "Ch. {} / {}  •  Illustration ({} / {})",
+                                current + 1,
+                                total,
+                                spread + 1,
+                                total_spreads
+                            )
+                        } else {
+                            format!(
+                                "Ch. {} / {}  •  Spread {} / {}",
+                                current + 1,
+                                total,
+                                spread + 1,
+                                total_spreads
+                            )
+                        };
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if spread + 1 < total_spreads {
-                                if ui.button("Next Page →").clicked() {
-                                    nav_cmd = Some(NavCmd::NextSpread);
+                        if show_nav_buttons {
+                            if spread > 0 {
+                                if ui.button("← Previous Page").clicked() {
+                                    nav_cmd = Some(NavCmd::PrevSpread);
                                 }
-                            } else if current + 1 < total && ui.button("Next Chapter →").clicked()
-                            {
-                                nav_cmd = Some(NavCmd::NextChapter);
+                            } else if current > 0 && ui.button("← Previous Chapter").clicked() {
+                                nav_cmd = Some(NavCmd::PrevChapter);
                             }
 
-                            let footer_label = if is_illustration {
-                                format!(
-                                    "Ch. {} / {}  •  Illustration ({} / {})",
-                                    current + 1,
-                                    total,
-                                    spread + 1,
-                                    total_spreads
-                                )
-                            } else {
-                                format!(
-                                    "Ch. {} / {}  •  Spread {} / {}",
-                                    current + 1,
-                                    total,
-                                    spread + 1,
-                                    total_spreads
-                                )
-                            };
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if spread + 1 < total_spreads {
+                                        if ui.button("Next Page →").clicked() {
+                                            nav_cmd = Some(NavCmd::NextSpread);
+                                        }
+                                    } else if current + 1 < total
+                                        && ui.button("Next Chapter →").clicked()
+                                    {
+                                        nav_cmd = Some(NavCmd::NextChapter);
+                                    }
 
+                                    ui.with_layout(
+                                        egui::Layout::centered_and_justified(
+                                            egui::Direction::LeftToRight,
+                                        ),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(footer_label)
+                                                    .size(13.0)
+                                                    .color(style.body_color),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                        } else {
                             ui.with_layout(
                                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                                 |ui| {
@@ -516,17 +598,23 @@ impl CbzApp {
                                     );
                                 },
                             );
-                        });
+                        }
                     },
                 );
             });
 
-            match nav_cmd {
-                Some(NavCmd::PrevSpread) => self.prev_page(),
-                Some(NavCmd::NextSpread) => self.next_page(),
-                Some(NavCmd::PrevChapter) => self.go_to_epub_chapter(current - 1, true),
-                Some(NavCmd::NextChapter) => self.go_to_epub_chapter(current + 1, false),
-                None => {}
+            if show_nav_buttons {
+                match nav_cmd {
+                    Some(NavCmd::PrevSpread) => self.prev_page(),
+                    Some(NavCmd::NextSpread) => self.next_page(),
+                    Some(NavCmd::PrevChapter) => self.go_to_epub_chapter(current - 1, true),
+                    Some(NavCmd::NextChapter) => self.go_to_epub_chapter(current + 1, false),
+                    None => {}
+                }
+            } else {
+                let can_prev = spread > 0 || current > 0;
+                let can_next = spread + 1 < total_spreads || current + 1 < total;
+                self.handle_epub_click_zones(ui, content_rect, can_prev, can_next);
             }
             return;
         }
@@ -544,6 +632,8 @@ impl CbzApp {
         }
 
         // 1-Column continuous scroll mode
+        let viewport_rect = ui.max_rect();
+        let show_nav_buttons = self.settings.page_nav_mode == PageNavMode::ArrowButtons;
         let restored_block = self.pending_epub_block.take();
         let settle_scroll_y = self.epub_pending_scroll_y.take();
         let mut scroll = egui::ScrollArea::vertical()
@@ -645,23 +735,26 @@ impl CbzApp {
                             }
                         }
 
-                        ui.add_space(28.0);
-                        draw_rule(ui, col_w, style.body_color);
-                        ui.add_space(16.0);
-                        ui.horizontal(|ui| {
-                            if current > 0 && ui.button("← Previous Chapter").clicked() {
-                                nav_target = Some(current - 1);
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if current + 1 < total && ui.button("Next Chapter →").clicked()
-                                    {
-                                        nav_target = Some(current + 1);
-                                    }
-                                },
-                            );
-                        });
+                        if show_nav_buttons {
+                            ui.add_space(28.0);
+                            draw_rule(ui, col_w, style.body_color);
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                if current > 0 && ui.button("← Previous Chapter").clicked() {
+                                    nav_target = Some(current - 1);
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if current + 1 < total
+                                            && ui.button("Next Chapter →").clicked()
+                                        {
+                                            nav_target = Some(current + 1);
+                                        }
+                                    },
+                                );
+                            });
+                        }
                     },
                 );
             });
@@ -684,6 +777,15 @@ impl CbzApp {
 
         if let Some(target) = nav_target {
             self.go_to_page(target);
+        } else if !show_nav_buttons {
+            let click_rect = egui::Rect::from_min_max(
+                viewport_rect.min,
+                egui::pos2(
+                    (viewport_rect.right() - 18.0).max(viewport_rect.left()),
+                    viewport_rect.bottom(),
+                ),
+            );
+            self.handle_epub_click_zones(ui, click_rect, current > 0, current + 1 < total);
         }
     }
 }
