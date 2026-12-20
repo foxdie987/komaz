@@ -387,7 +387,8 @@ impl CbzApp {
         if use_two_col {
             self.epub_pending_scroll_y = None;
 
-            let total_w = max_width.min((avail_w - 48.0).max(320.0));
+            let two_col_max_width = max_width * 1.25;
+            let total_w = two_col_max_width.min((avail_w - 64.0).max(320.0));
             let side_margin = ((avail_w - total_w) * 0.5).max(16.0);
             let col_gap = 48.0_f32;
             let top_pad = 24.0_f32;
@@ -622,11 +623,10 @@ impl CbzApp {
             } else {
                 let can_prev = spread > 0 || current > 0;
                 let can_next = spread + 1 < total_spreads || current + 1 < total;
-                let min_zone = (content_rect.width() * 0.08).clamp(40.0, 64.0);
                 let zone_w = if is_illustration {
                     content_rect.width() * 0.25
                 } else {
-                    side_margin.max(min_zone)
+                    side_margin.max(28.0)
                 };
                 self.handle_epub_click_zones(ui, content_rect, zone_w, can_prev, can_next);
             }
