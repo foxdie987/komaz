@@ -1,26 +1,59 @@
 use super::CbzApp;
-use crate::decode::{self, DecodedPixels};
+use crate::decode::{self, DecodedPixels, MAX_TEX_DIM};
 use crate::epub::{EpubBlock, TextSpan};
 use crate::state::EpubColumns;
 use fast_image_resize::Resizer;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+const BLOCKQUOTE_INDENT: f32 = 20.0;
+
+#[derive(Clone, Copy)]
+struct EpubTextStyle {
+    font_size: f32,
+    line_height: f32,
+    body_color: egui::Color32,
+    heading_color: egui::Color32,
+}
+
+enum EpubSpread {
+    TwoColumn { left: Vec<usize>, right: Vec<usize> },
+    Illustration { block_idx: usize },
+}
+
+impl EpubSpread {
+    fn first_block(&self) -> Option<usize> {
+        match self {
+            Self::TwoColumn { left, right } => left.first().or_else(|| right.first()).copied(),
+            Self::Illustration { block_idx } => Some(*block_idx),
+        }
+    }
+
+    fn contains_block(&self, target: usize) -> bool {
+        match self {
+            Self::TwoColumn { left, right } => left.contains(&target) || right.contains(&target),
+            Self::Illustration { block_idx } => *block_idx == target,
+        }
+    }
+}
 
 pub(super) struct EpubPageLayout {
     generation: u64,
     chapter: usize,
     col_w_px: u32,
     col_h_px: u32,
+    ppp_hundredths: u32,
     font_size_tenths: u32,
     line_height_hundredths: u32,
     loaded_images: usize,
-    columns: Vec<Vec<usize>>,
+    spreads: Vec<EpubSpread>,
+    last_rendered_spread: Option<usize>,
 }
 
 impl CbzApp {
     pub(super) fn epub_total_spreads(&self) -> usize {
         self.epub_layout_cache
             .as_ref()
-            .map(|c| c.columns.len().div_ceil(2).max(1))
+            .map(|c| c.spreads.len().max(1))
             .unwrap_or(1)
     }
 
@@ -32,11 +65,14 @@ impl CbzApp {
             return;
         };
 
+        let mut seen = HashSet::new();
         let missing: Vec<String> = chapter
             .blocks
             .iter()
             .filter_map(|b| match b {
-                EpubBlock::Image { path } if !self.epub_textures.contains_key(path) => {
+                EpubBlock::Image { path }
+                    if !self.epub_textures.contains_key(path) && seen.insert(path.as_str()) =>
+                {
                     Some(path.clone())
                 }
                 _ => None,
@@ -47,12 +83,15 @@ impl CbzApp {
             return;
         }
 
+        let target_h = self.viewport_height_px.clamp(1600, MAX_TEX_DIM);
         let mut resizer = Resizer::new();
         for img_path in missing {
             let tex = book
                 .read_resource(&img_path)
                 .ok()
-                .and_then(|bytes| decode::decode_and_downscale(&bytes, 0, 1600, &mut resizer).ok())
+                .and_then(|bytes| {
+                    decode::decode_and_downscale(&bytes, 0, target_h, &mut resizer).ok()
+                })
                 .map(|decoded| {
                     let size = [decoded.width as usize, decoded.height as usize];
                     let color_img = match decoded.pixels {
@@ -106,21 +145,14 @@ impl CbzApp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn ensure_epub_layout(
-        &mut self,
-        ui: &egui::Ui,
-        col_w: f32,
-        col_h: f32,
-        font_size: f32,
-        line_height: f32,
-        body_color: egui::Color32,
-        heading_color: egui::Color32,
-    ) {
-        let col_w_px = col_w.round() as u32;
-        let col_h_px = col_h.round() as u32;
-        let font_size_tenths = (font_size * 10.0).round() as u32;
-        let line_height_hundredths = (self.settings.epub_line_height * 100.0).round() as u32;
+    fn ensure_epub_layout(&mut self, ui: &egui::Ui, col_w: f32, col_h: f32, style: EpubTextStyle) {
+        let ppp = ui.ctx().pixels_per_point();
+        let col_w_px = col_w.round().max(0.0) as u32;
+        let col_h_px = col_h.round().max(0.0) as u32;
+        let ppp_hundredths = (ppp * 100.0).round().max(1.0) as u32;
+        let font_size_tenths = (style.font_size * 10.0).round().max(1.0) as u32;
+        let line_height_hundredths =
+            (self.settings.epub_line_height * 100.0).round().max(1.0) as u32;
         let loaded_images = self.epub_textures.len();
 
         let cache_valid = self.epub_layout_cache.as_ref().is_some_and(|c| {
@@ -128,6 +160,7 @@ impl CbzApp {
                 && c.chapter == self.current_page
                 && c.col_w_px == col_w_px
                 && c.col_h_px == col_h_px
+                && c.ppp_hundredths == ppp_hundredths
                 && c.font_size_tenths == font_size_tenths
                 && c.line_height_hundredths == line_height_hundredths
                 && c.loaded_images == loaded_images
@@ -137,39 +170,89 @@ impl CbzApp {
             return;
         }
 
-        let mut columns: Vec<Vec<usize>> = Vec::new();
+        // Preserve the user's current block across relayouts (resize, font change, TOC toggle).
+        let anchor_block = self
+            .epub_layout_cache
+            .as_ref()
+            .filter(|c| c.generation == self.generation && c.chapter == self.current_page)
+            .and_then(|c| c.spreads.get(self.epub_spread))
+            .and_then(EpubSpread::first_block);
+
+        let mut spreads: Vec<EpubSpread> = Vec::new();
         if let Some(book) = self.epub_book.as_ref()
             && let Some(chapter) = book.chapters.get(self.current_page)
         {
             let max_img_h = (col_h * 0.92).max(200.0);
+            let mut pending_cols: Vec<Vec<usize>> = Vec::new();
             let mut cur_col: Vec<usize> = Vec::new();
             let mut used_h: f32 = 0.0;
 
+            let flush_pending_cols = |pending: &mut Vec<Vec<usize>>, out: &mut Vec<EpubSpread>| {
+                let mut iter = pending.drain(..);
+                while let Some(left) = iter.next() {
+                    let right = iter.next().unwrap_or_default();
+                    out.push(EpubSpread::TwoColumn { left, right });
+                }
+            };
+
             for (idx, block) in chapter.blocks.iter().enumerate() {
+                if let EpubBlock::Image { path } = block
+                    && let Some(Some(tex)) = self.epub_textures.get(path)
+                    && is_feature_illustration(&chapter.blocks, tex, col_w, col_h, ppp)
+                {
+                    if !cur_col.is_empty() {
+                        pending_cols.push(std::mem::take(&mut cur_col));
+                        used_h = 0.0;
+                    }
+                    flush_pending_cols(&mut pending_cols, &mut spreads);
+                    spreads.push(EpubSpread::Illustration { block_idx: idx });
+                    continue;
+                }
+
                 let h = measure_epub_block_height(
                     ui,
                     block,
                     &self.epub_textures,
                     col_w,
                     max_img_h,
-                    font_size,
-                    line_height,
-                    body_color,
-                    heading_color,
+                    style,
                 );
+                if h <= 0.0 {
+                    continue;
+                }
                 if !cur_col.is_empty() && used_h + h > col_h {
-                    columns.push(std::mem::take(&mut cur_col));
+                    pending_cols.push(std::mem::take(&mut cur_col));
                     used_h = 0.0;
                 }
                 cur_col.push(idx);
                 used_h += h;
             }
+
             if !cur_col.is_empty() {
-                columns.push(cur_col);
+                pending_cols.push(cur_col);
             }
+            flush_pending_cols(&mut pending_cols, &mut spreads);
         }
-        if columns.is_empty() {
-            columns.push(Vec::new());
+
+        if spreads.is_empty() {
+            spreads.push(EpubSpread::TwoColumn {
+                left: Vec::new(),
+                right: Vec::new(),
+            });
+        }
+
+        if let Some(anchor) = anchor_block
+            && !self.epub_jump_to_last_spread
+            && let Some(new_spread) = spreads
+                .iter()
+                .position(|s| s.contains_block(anchor))
+                .or_else(|| {
+                    spreads
+                        .iter()
+                        .position(|s| s.first_block().is_some_and(|b| b >= anchor))
+                })
+        {
+            self.epub_spread = new_spread;
         }
 
         self.epub_layout_cache = Some(EpubPageLayout {
@@ -177,10 +260,12 @@ impl CbzApp {
             chapter: self.current_page,
             col_w_px,
             col_h_px,
+            ppp_hundredths,
             font_size_tenths,
             line_height_hundredths,
             loaded_images,
-            columns,
+            spreads,
+            last_rendered_spread: None,
         });
     }
 
@@ -190,11 +275,15 @@ impl CbzApp {
 
         let (_bg, body_color, heading_color) = self.settings.epub_theme.colors();
         let font_size = self.settings.epub_font_size;
-        let line_height = font_size * self.settings.epub_line_height;
+        let style = EpubTextStyle {
+            font_size,
+            line_height: font_size * self.settings.epub_line_height,
+            body_color,
+            heading_color,
+        };
         let max_width = self.settings.epub_max_width.clamp(800.0, 1500.0);
         let current = self.current_page;
         let total = self.total_pages;
-        let generation = self.generation;
 
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
@@ -214,15 +303,7 @@ impl CbzApp {
             let col_h = (avail_h - top_pad - footer_gap - footer_h - bottom_clearance).max(200.0);
             let max_img_h = (col_h * 0.92).max(200.0);
 
-            self.ensure_epub_layout(
-                ui,
-                col_w,
-                col_h,
-                font_size,
-                line_height,
-                body_color,
-                heading_color,
-            );
+            self.ensure_epub_layout(ui, col_w, col_h, style);
 
             let total_spreads = self.epub_total_spreads();
             if self.epub_jump_to_last_spread {
@@ -232,6 +313,10 @@ impl CbzApp {
                 self.epub_spread = self.epub_spread.min(total_spreads.saturating_sub(1));
             }
             let spread = self.epub_spread;
+            let reset_col_scroll = self
+                .epub_layout_cache
+                .as_ref()
+                .is_none_or(|c| c.last_rendered_spread != Some(spread));
 
             enum NavCmd {
                 PrevSpread,
@@ -242,108 +327,106 @@ impl CbzApp {
             let mut nav_cmd: Option<NavCmd> = None;
 
             ui.add_space(top_pad);
-            ui.horizontal(|ui| {
-                ui.add_space(side_margin);
 
-                let left_indices = self
-                    .epub_layout_cache
-                    .as_ref()
-                    .and_then(|c| c.columns.get(spread * 2));
-                let right_indices = self
-                    .epub_layout_cache
-                    .as_ref()
-                    .and_then(|c| c.columns.get(spread * 2 + 1));
+            let is_illustration = match self
+                .epub_layout_cache
+                .as_ref()
+                .and_then(|c| c.spreads.get(spread))
+            {
+                Some(EpubSpread::Illustration { block_idx }) => {
+                    let block_idx = *block_idx;
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(avail_w, col_h), egui::Sense::hover());
+                    if let Some(book) = self.epub_book.as_ref()
+                        && let Some(chapter) = book.chapters.get(current)
+                        && let Some(EpubBlock::Image { path }) = chapter.blocks.get(block_idx)
+                        && let Some(Some(tex)) = self.epub_textures.get(path)
+                    {
+                        let sz = tex.size_vec2();
+                        if sz.x > 0.0 && sz.y > 0.0 {
+                            let max_w = (rect.width() - 48.0).max(1.0);
+                            let max_h = rect.height().max(1.0);
+                            let scale = (max_w / sz.x).min(max_h / sz.y);
+                            let draw_sz = sz * scale;
+                            let img_rect = egui::Rect::from_center_size(rect.center(), draw_sz);
+                            let uv = egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(1.0, 1.0),
+                            );
+                            ui.painter_at(rect)
+                                .image(tex.id(), img_rect, uv, egui::Color32::WHITE);
+                        }
+                    }
+                    true
+                }
+                Some(EpubSpread::TwoColumn { left, right }) => {
+                    let blocks = self
+                        .epub_book
+                        .as_ref()
+                        .and_then(|b| b.chapters.get(current))
+                        .map(|c| c.blocks.as_slice())
+                        .unwrap_or(&[]);
 
-                // Left column
-                ui.allocate_ui_with_layout(
-                    egui::vec2(col_w, col_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt(("epub_col_l", generation, current, spread))
-                            .max_height(col_h)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.set_width(col_w);
-                                if let Some(book) = self.epub_book.as_ref()
-                                    && let Some(chapter) = book.chapters.get(current)
-                                    && let Some(indices) = left_indices
-                                {
-                                    for &idx in indices {
-                                        if let Some(block) = chapter.blocks.get(idx) {
-                                            draw_epub_block(
-                                                ui,
-                                                block,
-                                                &self.epub_textures,
-                                                col_w,
-                                                max_img_h,
-                                                font_size,
-                                                line_height,
-                                                body_color,
-                                                heading_color,
-                                            );
-                                        }
-                                    }
-                                }
-                            });
-                    },
-                );
+                    ui.horizontal(|ui| {
+                        ui.add_space(side_margin);
 
-                // Subtle center book-gutter divider
-                let (gutter_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(col_gap, col_h), egui::Sense::hover());
-                let mid_x = gutter_rect.center().x;
-                let divider_color = egui::Color32::from_rgba_unmultiplied(
-                    body_color.r(),
-                    body_color.g(),
-                    body_color.b(),
-                    35,
-                );
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(mid_x, gutter_rect.top()),
-                        egui::pos2(mid_x, gutter_rect.bottom()),
-                    ],
-                    egui::Stroke::new(1.0, divider_color),
-                );
+                        draw_epub_column(
+                            ui,
+                            "epub_col_l",
+                            reset_col_scroll,
+                            blocks,
+                            left,
+                            &self.epub_textures,
+                            col_w,
+                            col_h,
+                            max_img_h,
+                            style,
+                        );
 
-                // Right column
-                ui.allocate_ui_with_layout(
-                    egui::vec2(col_w, col_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt(("epub_col_r", generation, current, spread))
-                            .max_height(col_h)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.set_width(col_w);
-                                if let Some(book) = self.epub_book.as_ref()
-                                    && let Some(chapter) = book.chapters.get(current)
-                                    && let Some(indices) = right_indices
-                                {
-                                    for &idx in indices {
-                                        if let Some(block) = chapter.blocks.get(idx) {
-                                            draw_epub_block(
-                                                ui,
-                                                block,
-                                                &self.epub_textures,
-                                                col_w,
-                                                max_img_h,
-                                                font_size,
-                                                line_height,
-                                                body_color,
-                                                heading_color,
-                                            );
-                                        }
-                                    }
-                                }
-                            });
-                    },
-                );
-            });
+                        // Subtle center book-gutter divider
+                        let (gutter_rect, _) = ui
+                            .allocate_exact_size(egui::vec2(col_gap, col_h), egui::Sense::hover());
+                        let mid_x = gutter_rect.center().x;
+                        let divider_color = egui::Color32::from_rgba_unmultiplied(
+                            style.body_color.r(),
+                            style.body_color.g(),
+                            style.body_color.b(),
+                            35,
+                        );
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(mid_x, gutter_rect.top()),
+                                egui::pos2(mid_x, gutter_rect.bottom()),
+                            ],
+                            egui::Stroke::new(1.0, divider_color),
+                        );
 
-            // Footer navigation bar
+                        draw_epub_column(
+                            ui,
+                            "epub_col_r",
+                            reset_col_scroll,
+                            blocks,
+                            right,
+                            &self.epub_textures,
+                            col_w,
+                            col_h,
+                            max_img_h,
+                            style,
+                        );
+                    });
+                    false
+                }
+                None => {
+                    ui.allocate_exact_size(egui::vec2(avail_w, col_h), egui::Sense::hover());
+                    false
+                }
+            };
+
+            if let Some(cache) = self.epub_layout_cache.as_mut() {
+                cache.last_rendered_spread = Some(spread);
+            }
+
+            // Footer navigation bar (keeps consistent alignment across text and illustration spreads)
             ui.add_space(footer_gap);
             ui.horizontal(|ui| {
                 ui.add_space(side_margin);
@@ -369,19 +452,31 @@ impl CbzApp {
                                 nav_cmd = Some(NavCmd::NextChapter);
                             }
 
+                            let footer_label = if is_illustration {
+                                format!(
+                                    "Ch. {} / {}  •  Illustration ({} / {})",
+                                    current + 1,
+                                    total,
+                                    spread + 1,
+                                    total_spreads
+                                )
+                            } else {
+                                format!(
+                                    "Ch. {} / {}  •  Spread {} / {}",
+                                    current + 1,
+                                    total,
+                                    spread + 1,
+                                    total_spreads
+                                )
+                            };
+
                             ui.with_layout(
                                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                                 |ui| {
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "Ch. {} / {}  •  Spread {} / {}",
-                                            current + 1,
-                                            total,
-                                            spread + 1,
-                                            total_spreads
-                                        ))
-                                        .size(13.0)
-                                        .color(body_color),
+                                        egui::RichText::new(footer_label)
+                                            .size(13.0)
+                                            .color(style.body_color),
                                     );
                                 },
                             );
@@ -400,10 +495,18 @@ impl CbzApp {
             return;
         }
 
+        // Clear 2-column layout state when in 1-column scroll or narrow-window fallback
+        // so keyboard navigation turns chapters cleanly instead of stepping invisible spreads.
+        if self.epub_layout_cache.is_some() || self.epub_spread != 0 {
+            self.epub_layout_cache = None;
+            self.epub_spread = 0;
+            self.epub_jump_to_last_spread = false;
+        }
+
         // 1-Column continuous scroll mode
         let mut nav_target: Option<usize> = None;
         let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(("epub_scroll", generation, current))
+            .id_salt("epub_scroll")
             .auto_shrink([false, false]);
         if self.epub_scroll_to_top {
             scroll = scroll.vertical_scroll_offset(0.0);
@@ -424,6 +527,7 @@ impl CbzApp {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(col_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
                         let Some(book) = self.epub_book.as_ref() else {
                             return;
@@ -439,16 +543,13 @@ impl CbzApp {
                                 &self.epub_textures,
                                 col_w,
                                 max_img_h,
-                                font_size,
-                                line_height,
-                                body_color,
-                                heading_color,
+                                style,
                             );
                         }
 
                         ui.add_space(28.0);
-                        ui.separator();
-                        ui.add_space(12.0);
+                        draw_rule(ui, col_w, style.body_color);
+                        ui.add_space(16.0);
                         ui.horizontal(|ui| {
                             if current > 0 && ui.button("← Previous Chapter").clicked() {
                                 nav_target = Some(current - 1);
@@ -475,26 +576,114 @@ impl CbzApp {
     }
 }
 
+fn is_feature_illustration(
+    chapter_blocks: &[EpubBlock],
+    tex: &egui::TextureHandle,
+    col_w: f32,
+    col_h: f32,
+    ppp: f32,
+) -> bool {
+    let sz = tex.size_vec2();
+    if sz.x <= 0.0 || sz.y <= 0.0 {
+        return false;
+    }
+    // Image-only chapters (covers, color insert plates) always display in 1-page mode.
+    if chapter_blocks
+        .iter()
+        .all(|b| matches!(b, EpubBlock::Image { .. }))
+    {
+        return true;
+    }
+    // Keep small inline ornaments / horizontal-rule flourishes inline with prose.
+    let large_enough = sz.x >= 220.0 && sz.y >= 220.0;
+    let prominent = sz.y >= 320.0 || sz.y >= col_h * ppp * 0.35 || sz.x >= col_w * ppp * 0.75;
+    large_enough && prominent
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_epub_column(
+    ui: &mut egui::Ui,
+    scroll_id: &str,
+    reset_scroll: bool,
+    blocks: &[EpubBlock],
+    indices: &[usize],
+    textures: &HashMap<String, Option<egui::TextureHandle>>,
+    col_w: f32,
+    col_h: f32,
+    max_img_h: f32,
+    style: EpubTextStyle,
+) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(col_w, col_h),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt(scroll_id)
+                .max_height(col_h)
+                .auto_shrink([false, false]);
+            if reset_scroll {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll.show(ui, |ui| {
+                ui.set_width(col_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for &idx in indices {
+                    if let Some(block) = blocks.get(idx) {
+                        draw_epub_block(ui, block, textures, col_w, max_img_h, style);
+                    }
+                }
+            });
+        },
+    );
+}
+
+fn make_heading_job(
+    level: u8,
+    text: &str,
+    col_w: f32,
+    style: EpubTextStyle,
+) -> egui::text::LayoutJob {
+    let scale = match level {
+        1 => 1.55,
+        2 => 1.35,
+        3 => 1.2,
+        _ => 1.1,
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = col_w;
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(style.font_size * scale),
+            color: style.heading_color,
+            ..Default::default()
+        },
+    );
+    job
+}
+
 fn make_paragraph_job(
     spans: &[TextSpan],
     blockquote: bool,
     col_w: f32,
-    font_size: f32,
-    line_height: f32,
-    body_color: egui::Color32,
-    heading_color: egui::Color32,
+    style: EpubTextStyle,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = if blockquote {
-        (col_w - 24.0).max(120.0)
+        (col_w - BLOCKQUOTE_INDENT).max(120.0)
     } else {
         col_w
     };
     for span in spans {
         let fmt = egui::TextFormat {
-            font_id: egui::FontId::proportional(font_size),
-            line_height: Some(line_height),
-            color: if span.bold { heading_color } else { body_color },
+            font_id: egui::FontId::proportional(style.font_size),
+            line_height: Some(style.line_height),
+            color: if span.bold {
+                style.heading_color
+            } else {
+                style.body_color
+            },
             italics: span.italic || blockquote,
             ..Default::default()
         };
@@ -503,113 +692,63 @@ fn make_paragraph_job(
     job
 }
 
-#[allow(clippy::too_many_arguments)]
 fn measure_epub_block_height(
     ui: &egui::Ui,
     block: &EpubBlock,
     textures: &HashMap<String, Option<egui::TextureHandle>>,
     col_w: f32,
     max_img_h: f32,
-    font_size: f32,
-    line_height: f32,
-    body_color: egui::Color32,
-    heading_color: egui::Color32,
+    style: EpubTextStyle,
 ) -> f32 {
     match block {
         EpubBlock::Heading { level, text } => {
-            let scale = match level {
-                1 => 1.55,
-                2 => 1.35,
-                3 => 1.2,
-                _ => 1.1,
-            };
-            let mut job = egui::text::LayoutJob::default();
-            job.wrap.max_width = col_w;
-            job.append(
-                text,
-                0.0,
-                egui::TextFormat {
-                    font_id: egui::FontId::proportional(font_size * scale),
-                    color: heading_color,
-                    ..Default::default()
-                },
-            );
-            ui.painter().layout_job(job).size().y + font_size * 1.1 + 8.0
+            let job = make_heading_job(*level, text, col_w, style);
+            ui.painter().layout_job(job).size().y + style.font_size * 1.1
         }
         EpubBlock::Paragraph { spans, blockquote } => {
-            let job = make_paragraph_job(
-                spans,
-                *blockquote,
-                col_w,
-                font_size,
-                line_height,
-                body_color,
-                heading_color,
-            );
-            ui.painter().layout_job(job).size().y + font_size * 0.65 + 4.0
+            let job = make_paragraph_job(spans, *blockquote, col_w, style);
+            ui.painter().layout_job(job).size().y + style.font_size * 0.65
         }
         EpubBlock::Image { path } => {
             if let Some(Some(tex)) = textures.get(path) {
                 let sz = tex.size_vec2();
                 if sz.x > 0.0 && sz.y > 0.0 {
                     let scale = (col_w / sz.x).min(max_img_h / sz.y).min(1.0);
-                    return sz.y * scale + font_size * 0.75 + 6.0;
+                    return sz.y * scale + style.font_size * 0.75;
                 }
             }
             0.0
         }
-        EpubBlock::Rule => font_size * 0.8 + 12.0,
+        EpubBlock::Rule => style.font_size * 0.8 + 1.0,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_epub_block(
     ui: &mut egui::Ui,
     block: &EpubBlock,
     textures: &HashMap<String, Option<egui::TextureHandle>>,
     col_w: f32,
     max_img_h: f32,
-    font_size: f32,
-    line_height: f32,
-    body_color: egui::Color32,
-    heading_color: egui::Color32,
+    style: EpubTextStyle,
 ) {
     match block {
         EpubBlock::Heading { level, text } => {
-            let scale = match level {
-                1 => 1.55,
-                2 => 1.35,
-                3 => 1.2,
-                _ => 1.1,
-            };
-            ui.add_space(font_size * 0.6);
-            ui.label(
-                egui::RichText::new(text)
-                    .size(font_size * scale)
-                    .strong()
-                    .color(heading_color),
-            );
-            ui.add_space(font_size * 0.5);
+            ui.add_space(style.font_size * 0.6);
+            ui.label(make_heading_job(*level, text, col_w, style));
+            ui.add_space(style.font_size * 0.5);
         }
         EpubBlock::Paragraph { spans, blockquote } => {
-            let job = make_paragraph_job(
-                spans,
-                *blockquote,
-                col_w,
-                font_size,
-                line_height,
-                body_color,
-                heading_color,
-            );
+            let job = make_paragraph_job(spans, *blockquote, col_w, style);
             if *blockquote {
                 ui.horizontal(|ui| {
-                    ui.add_space(20.0);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(BLOCKQUOTE_INDENT);
                     ui.label(job);
                 });
             } else {
                 ui.label(job);
             }
-            ui.add_space(font_size * 0.65);
+            ui.add_space(style.font_size * 0.65);
         }
         EpubBlock::Image { path } => {
             if let Some(Some(tex)) = textures.get(path) {
@@ -617,17 +756,31 @@ fn draw_epub_block(
                 if sz.x > 0.0 && sz.y > 0.0 {
                     let scale = (col_w / sz.x).min(max_img_h / sz.y).min(1.0);
                     let draw_sz = sz * scale;
-                    ui.vertical_centered(|ui| {
-                        ui.add(egui::Image::new((tex.id(), draw_sz)));
-                    });
-                    ui.add_space(font_size * 0.75);
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(col_w, draw_sz.y), egui::Sense::hover());
+                    let img_rect = egui::Rect::from_center_size(rect.center(), draw_sz);
+                    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                    ui.painter_at(rect)
+                        .image(tex.id(), img_rect, uv, egui::Color32::WHITE);
+                    ui.add_space(style.font_size * 0.75);
                 }
             }
         }
         EpubBlock::Rule => {
-            ui.add_space(font_size * 0.4);
-            ui.separator();
-            ui.add_space(font_size * 0.4);
+            ui.add_space(style.font_size * 0.4);
+            draw_rule(ui, col_w, style.body_color);
+            ui.add_space(style.font_size * 0.4);
         }
     }
+}
+
+fn draw_rule(ui: &mut egui::Ui, width: f32, body_color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), egui::Sense::hover());
+    let color =
+        egui::Color32::from_rgba_unmultiplied(body_color.r(), body_color.g(), body_color.b(), 70);
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+        egui::Stroke::new(1.0, color),
+    );
 }
