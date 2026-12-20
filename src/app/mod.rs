@@ -657,6 +657,7 @@ impl CbzApp {
                     );
                 }
                 WorkerEvent::OpenError { message, .. } => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title("Komaz".to_string()));
                     self.pending_resume_page = None;
                     self.pending_resume_block = None;
                     self.status_msg = Some(message);

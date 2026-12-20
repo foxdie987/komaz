@@ -586,13 +586,13 @@ fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubBlock> {
             && last.bold == bold
             && last.italic == italic
         {
-            if last.text.ends_with(' ') && collapsed.starts_with(' ') {
+            if last.text.ends_with([' ', '\n']) && collapsed.starts_with(' ') {
                 last.text.push_str(collapsed.trim_start_matches(' '));
             } else {
                 last.text.push_str(&collapsed);
             }
         } else {
-            let text = if spans.last().is_some_and(|s| s.text.ends_with(' ')) {
+            let text = if spans.last().is_some_and(|s| s.text.ends_with([' ', '\n'])) {
                 collapsed.trim_start_matches(' ').to_string()
             } else {
                 collapsed

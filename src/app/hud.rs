@@ -50,21 +50,23 @@ impl CbzApp {
                     ui.separator();
 
                     if ui
-                        .button("A-")
+                        .add_enabled(self.settings.epub_font_size > 12.0, egui::Button::new("A-"))
                         .on_hover_text("Decrease font size")
                         .clicked()
                     {
                         self.settings.epub_font_size =
                             (self.settings.epub_font_size - 1.0).clamp(12.0, 36.0);
+                        self.save_state();
                     }
                     ui.label(format!("{}pt", self.settings.epub_font_size.round() as u32));
                     if ui
-                        .button("A+")
+                        .add_enabled(self.settings.epub_font_size < 36.0, egui::Button::new("A+"))
                         .on_hover_text("Increase font size")
                         .clicked()
                     {
                         self.settings.epub_font_size =
                             (self.settings.epub_font_size + 1.0).clamp(12.0, 36.0);
+                        self.save_state();
                     }
 
                     ui.separator();

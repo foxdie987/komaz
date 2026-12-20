@@ -50,7 +50,7 @@ pub const KEYBINDS: &[Keybind] = &[
         action: Action::ToggleSpread,
         keys: &[egui::Key::D],
         ctrl: false,
-        description: "Toggle 1-Page / 2-Page spread",
+        description: "Toggle 1-Page / 2-Page spread (or EPUB columns)",
     },
     Keybind {
         action: Action::ToggleRtl,
@@ -179,7 +179,10 @@ pub fn about_rows(ctrl_pan: bool, click_zones: bool) -> Vec<(String, &'static st
             "Previous / Next page (flips in RTL)",
         ));
     }
-    rows.push(("Ctrl + Scroll".to_string(), "Zoom in / out"));
+    rows.push((
+        "Ctrl + Scroll".to_string(),
+        "Zoom in / out (or EPUB font size)",
+    ));
     let pan_key = if ctrl_pan {
         "Ctrl + Mouse Drag"
     } else {

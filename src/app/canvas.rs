@@ -244,7 +244,7 @@ impl CbzApp {
     }
 
     fn draw_nav_arrows(&mut self, ui: &mut egui::Ui, rect: egui::Rect, allow_hover: bool) {
-        if !allow_hover || self.total_pages <= 1 {
+        if !allow_hover || self.dragging_slider || self.total_pages <= 1 {
             return;
         }
         let Some(pos) = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
