@@ -9,13 +9,15 @@ impl CbzApp {
         dock_slider: bool,
     ) {
         egui::Panel::top("top_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .button("Open")
-                    .on_hover_text(format!(
-                        "Open comic archive ({})",
-                        hotkeys::primary_label(Action::Open)
-                    ))
+                    .on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "Open comic or book ({})",
+                            hotkeys::primary_label(Action::Open)
+                        ));
+                    })
                     .clicked()
                 {
                     self.pick_file();
@@ -34,10 +36,12 @@ impl CbzApp {
 
                     if ui
                         .button(self.settings.epub_columns.label())
-                        .on_hover_text(format!(
-                            "Toggle 1-Column / 2-Column layout ({})",
-                            hotkeys::primary_label(Action::ToggleSpread)
-                        ))
+                        .on_hover_ui(|ui| {
+                            ui.label(format!(
+                                "Toggle 1-Column / 2-Column layout ({})",
+                                hotkeys::primary_label(Action::ToggleSpread)
+                            ));
+                        })
                         .clicked()
                     {
                         self.toggle_epub_columns();
@@ -79,10 +83,12 @@ impl CbzApp {
                     };
                     if ui
                         .button(spread_label)
-                        .on_hover_text(format!(
-                            "Toggle 1-Page / 2-Page spread ({})",
-                            hotkeys::primary_label(Action::ToggleSpread)
-                        ))
+                        .on_hover_ui(|ui| {
+                            ui.label(format!(
+                                "Toggle 1-Page / 2-Page spread ({})",
+                                hotkeys::primary_label(Action::ToggleSpread)
+                            ));
+                        })
                         .clicked()
                     {
                         self.toggle_spread_mode();
@@ -91,10 +97,12 @@ impl CbzApp {
                     let rtl_label = if self.rtl_mode { "RTL" } else { "LTR" };
                     if ui
                         .button(rtl_label)
-                        .on_hover_text(format!(
-                            "Toggle Manga Right-to-Left ({})",
-                            hotkeys::primary_label(Action::ToggleRtl)
-                        ))
+                        .on_hover_ui(|ui| {
+                            ui.label(format!(
+                                "Toggle Manga Right-to-Left ({})",
+                                hotkeys::primary_label(Action::ToggleRtl)
+                            ));
+                        })
                         .clicked()
                     {
                         self.rtl_mode = !self.rtl_mode;
@@ -112,10 +120,12 @@ impl CbzApp {
                     let zoom_pct = format!("{}%", (self.zoom * 100.0).round() as u32);
                     if ui
                         .button(zoom_pct)
-                        .on_hover_text(format!(
-                            "Reset zoom and pan ({})",
-                            hotkeys::primary_label(Action::Escape)
-                        ))
+                        .on_hover_ui(|ui| {
+                            ui.label(format!(
+                                "Reset zoom and pan ({})",
+                                hotkeys::primary_label(Action::Escape)
+                            ));
+                        })
                         .clicked()
                     {
                         self.reset_view();
@@ -133,10 +143,12 @@ impl CbzApp {
 
                 if ui
                     .button("Fullscreen")
-                    .on_hover_text(format!(
-                        "Toggle Fullscreen ({})",
-                        hotkeys::primary_label(Action::ToggleFullscreen)
-                    ))
+                    .on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "Toggle Fullscreen ({})",
+                            hotkeys::primary_label(Action::ToggleFullscreen)
+                        ));
+                    })
                     .clicked()
                 {
                     self.toggle_fullscreen(ctx);
@@ -144,10 +156,12 @@ impl CbzApp {
 
                 if ui
                     .button("Hide HUD")
-                    .on_hover_text(format!(
-                        "Hide toolbar ({})",
-                        hotkeys::primary_label(Action::ToggleHud)
-                    ))
+                    .on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "Hide toolbar ({})",
+                            hotkeys::primary_label(Action::ToggleHud)
+                        ));
+                    })
                     .clicked()
                 {
                     self.show_hud = false;
@@ -155,30 +169,28 @@ impl CbzApp {
 
                 if ui
                     .button("Settings")
-                    .on_hover_text(format!(
-                        "Open settings ({})",
-                        hotkeys::primary_label(Action::ToggleSettings)
-                    ))
+                    .on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "Open settings ({})",
+                            hotkeys::primary_label(Action::ToggleSettings)
+                        ));
+                    })
                     .clicked()
                 {
-                    self.show_settings = !self.show_settings;
-                    if self.show_settings {
-                        self.show_about = false;
-                    }
+                    self.toggle_settings();
                 }
 
                 if ui
                     .button("About")
-                    .on_hover_text(format!(
-                        "About Komaz & hotkeys ({})",
-                        hotkeys::primary_label(Action::ToggleAbout)
-                    ))
+                    .on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "About Komaz & hotkeys ({})",
+                            hotkeys::primary_label(Action::ToggleAbout)
+                        ));
+                    })
                     .clicked()
                 {
-                    self.show_about = !self.show_about;
-                    if self.show_about {
-                        self.show_settings = false;
-                    }
+                    self.toggle_about();
                 }
             });
         });
@@ -191,16 +203,21 @@ impl CbzApp {
     }
 
     pub(super) fn draw_show_hud_overlay(&mut self, ctx: &egui::Context) {
+        if self.show_about || self.show_settings {
+            return;
+        }
         if ctx.input(|i| i.pointer.hover_pos().is_some_and(|pos| pos.y < 60.0)) {
             egui::Area::new(egui::Id::unique("show_hud_overlay"))
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
                 .show(ctx, |ui| {
                     if ui
                         .button("Show HUD")
-                        .on_hover_text(format!(
-                            "Show toolbar ({})",
-                            hotkeys::primary_label(Action::ToggleHud)
-                        ))
+                        .on_hover_ui(|ui| {
+                            ui.label(format!(
+                                "Show toolbar ({})",
+                                hotkeys::primary_label(Action::ToggleHud)
+                            ));
+                        })
                         .clicked()
                     {
                         self.show_hud = true;
