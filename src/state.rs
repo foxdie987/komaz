@@ -128,6 +128,7 @@ pub struct AppState {
     pub last_file: Option<PathBuf>,
     pub last_page: usize,
     pub last_epub_block: usize,
+    pub last_epub_label: Option<String>,
 }
 
 impl AppState {
@@ -180,10 +181,15 @@ impl AppState {
             defaults.epub_max_width,
         );
         if state.settings.resume_mode == ResumeMode::Off {
-            if state.last_file.is_some() || state.last_page != 0 || state.last_epub_block != 0 {
+            if state.last_file.is_some()
+                || state.last_page != 0
+                || state.last_epub_block != 0
+                || state.last_epub_label.is_some()
+            {
                 state.last_file = None;
                 state.last_page = 0;
                 state.last_epub_block = 0;
+                state.last_epub_label = None;
                 state.save();
             }
         } else if let Some(ref file) = state.last_file
@@ -192,6 +198,7 @@ impl AppState {
             state.last_file = None;
             state.last_page = 0;
             state.last_epub_block = 0;
+            state.last_epub_label = None;
             state.save();
         }
         state

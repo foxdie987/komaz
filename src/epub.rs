@@ -36,6 +36,7 @@ pub enum EpubBlock {
 pub struct EpubChapter {
     pub title: String,
     pub blocks: Vec<EpubBlock>,
+    pub chapter_number: Option<usize>,
 }
 
 pub struct EpubBook {
@@ -44,6 +45,7 @@ pub struct EpubBook {
     pub title: Option<String>,
     pub author: Option<String>,
     pub chapters: Vec<EpubChapter>,
+    pub chapter_count: usize,
 }
 
 pub fn is_epub(path: &Path) -> bool {
@@ -104,11 +106,13 @@ impl EpubBook {
         }
 
         let skip_nav = used_nav_toc.then_some(opf.nav_path.as_deref()).flatten();
-        let chapters = assemble_chapters(docs, &toc_titles, skip_nav);
+        let mut chapters = assemble_chapters(docs, &toc_titles, skip_nav);
 
         if chapters.is_empty() {
             return Err("No readable chapters found in this EPUB.".into());
         }
+
+        let chapter_count = assign_chapter_numbers(&mut chapters, opf.publisher.as_deref());
 
         Ok(Self {
             archive: Mutex::new(archive),
@@ -116,6 +120,7 @@ impl EpubBook {
             title: opf.title,
             author: opf.author,
             chapters,
+            chapter_count,
         })
     }
 
@@ -132,6 +137,42 @@ impl EpubBook {
         read_zip_entry(&mut archive, &self.lower_index, entry_path)
             .ok_or_else(|| format!("Resource '{entry_path}' not found in EPUB"))
     }
+
+    /// Label for the wide 2-column footer (e.g. "Ch. 1 / 31" or "Epilogue: ...").
+    pub fn section_label(&self, index: usize, max_chars: usize) -> String {
+        let Some(chapter) = self.chapters.get(index) else {
+            return format!("{} / {}", index + 1, self.chapters.len());
+        };
+        if let Some(num) = chapter.chapter_number {
+            format!("Ch. {num} / {}", self.chapter_count)
+        } else {
+            truncate_chars(&chapter.title, max_chars)
+        }
+    }
+
+    /// Compact label for the bottom slider (strips subtitles on non-chapters).
+    pub fn short_section_label(&self, index: usize) -> String {
+        let Some(chapter) = self.chapters.get(index) else {
+            return format!("{} / {}", index + 1, self.chapters.len());
+        };
+        if let Some(num) = chapter.chapter_number {
+            format!("Ch. {num} / {}", self.chapter_count)
+        } else {
+            truncate_chars(strip_subtitle(&chapter.title), 20)
+        }
+    }
+
+    /// Concise location label stored for the welcome-screen resume button.
+    pub fn resume_section_label(&self, index: usize) -> String {
+        let Some(chapter) = self.chapters.get(index) else {
+            return format!("Section {}", index + 1);
+        };
+        if let Some(num) = chapter.chapter_number {
+            format!("Ch. {num}")
+        } else {
+            truncate_chars(strip_subtitle(&chapter.title), 24)
+        }
+    }
 }
 
 struct SpineItem {
@@ -142,6 +183,7 @@ struct SpineItem {
 struct OpfData {
     title: Option<String>,
     author: Option<String>,
+    publisher: Option<String>,
     spine_items: Vec<SpineItem>,
     nav_path: Option<String>,
     ncx_path: Option<String>,
@@ -188,6 +230,7 @@ fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
 
     let mut title: Option<String> = None;
     let mut author: Option<String> = None;
+    let mut publisher: Option<String> = None;
     let mut current_meta_tag: Option<String> = None;
     let mut meta_buf = String::new();
     let mut manifest: HashMap<String, String> = HashMap::new();
@@ -201,7 +244,7 @@ fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
             Ok(Event::Start(e)) => {
                 let tag = local_name_lower(&e);
                 match tag.as_str() {
-                    "title" | "creator" => {
+                    "title" | "creator" | "publisher" => {
                         current_meta_tag = Some(tag);
                         meta_buf.clear();
                     }
@@ -266,6 +309,7 @@ fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
                         match tag {
                             "title" if title.is_none() => title = Some(val),
                             "creator" if author.is_none() => author = Some(val),
+                            "publisher" if publisher.is_none() => publisher = Some(val),
                             _ => {}
                         }
                     }
@@ -299,6 +343,7 @@ fn parse_opf(bytes: &[u8], opf_path: &str) -> Result<OpfData, String> {
     Ok(OpfData {
         title,
         author,
+        publisher,
         spine_items,
         nav_path,
         ncx_path,
@@ -378,7 +423,11 @@ fn assemble_chapters(
         }
 
         if let Some(title) = toc_title {
-            chapters.push(EpubChapter { title, blocks });
+            chapters.push(EpubChapter {
+                title,
+                blocks,
+                chapter_number: None,
+            });
             continue;
         }
 
@@ -416,10 +465,290 @@ fn assemble_chapters(
             }
         });
 
-        chapters.push(EpubChapter { title, blocks });
+        chapters.push(EpubChapter {
+            title,
+            blocks,
+            chapter_number: None,
+        });
     }
 
     chapters
+}
+
+fn assign_chapter_numbers(chapters: &mut [EpubChapter], publisher: Option<&str>) -> usize {
+    let mut count = 0;
+    for ch in chapters.iter_mut() {
+        if is_non_chapter_section(&ch.title, &ch.blocks, publisher) {
+            ch.chapter_number = None;
+        } else {
+            count += 1;
+            ch.chapter_number = Some(count);
+        }
+    }
+    count
+}
+
+fn is_non_chapter_section(title: &str, blocks: &[EpubBlock], publisher: Option<&str>) -> bool {
+    let normalized = title.trim().to_ascii_lowercase();
+    if starts_with_chapter_marker(&normalized) {
+        return false;
+    }
+    if blocks.iter().all(|b| matches!(b, EpubBlock::Image { .. })) {
+        return true;
+    }
+    matches_publisher_section(&normalized, publisher) || is_non_chapter_title(&normalized)
+}
+
+fn matches_publisher_section(norm: &str, publisher: Option<&str>) -> bool {
+    let Some(pub_raw) = publisher else {
+        return false;
+    };
+    let pub_lower = pub_raw.trim().to_ascii_lowercase();
+    if pub_lower.len() < 3 {
+        return false;
+    }
+    if norm == pub_lower {
+        return true;
+    }
+    if let Some(rest) = norm.strip_prefix("about ") {
+        let rest = rest.trim();
+        if rest == pub_lower
+            || rest.contains(&pub_lower)
+            || (rest.len() >= 4 && pub_lower.starts_with(rest))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with_chapter_marker(lower: &str) -> bool {
+    if let Some(rest) = lower.strip_prefix("chapter") {
+        return rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphabetic();
+    }
+    if let Some(rest) = lower
+        .strip_prefix("ch.")
+        .or_else(|| lower.strip_prefix("ch "))
+    {
+        return rest.trim_start().starts_with(|c: char| c.is_ascii_digit());
+    }
+    if let Some(rest) = lower.strip_prefix("episode") {
+        return rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphabetic();
+    }
+    if lower.starts_with('第') {
+        return lower.contains(['章', '話', '節', '部']);
+    }
+    false
+}
+
+fn is_non_chapter_title(lower: &str) -> bool {
+    let norm = lower.replace('’', "'");
+
+    const EXACT_OR_HEAD: &[&str] = &[
+        "cover",
+        "front cover",
+        "back cover",
+        "cover art",
+        "cover image",
+        "cover page",
+        "title",
+        "title page",
+        "titlepage",
+        "half title",
+        "half-title",
+        "frontispiece",
+        "front matter",
+        "frontmatter",
+        "back matter",
+        "backmatter",
+        "table of contents",
+        "contents",
+        "toc",
+        "navigation",
+        "dedication",
+        "epigraph",
+        "foreword",
+        "preface",
+        "introduction",
+        "prologue",
+        "prelude",
+        "interlude",
+        "intermission",
+        "epilogue",
+        "afterword",
+        "postscript",
+        "illustration",
+        "illustrations",
+        "color illustration",
+        "color illustrations",
+        "colour illustration",
+        "colour illustrations",
+        "color insert",
+        "color inserts",
+        "colour insert",
+        "colour inserts",
+        "insert",
+        "inserts",
+        "gallery",
+        "art gallery",
+        "character",
+        "characters",
+        "character profile",
+        "character profiles",
+        "cast",
+        "map",
+        "maps",
+        "glossary",
+        "appendix",
+        "appendices",
+        "side story",
+        "side stories",
+        "short story",
+        "short stories",
+        "bonus",
+        "bonus story",
+        "bonus chapter",
+        "extra",
+        "extras",
+        "extra story",
+        "extra chapter",
+        "omake",
+        "special",
+        "copyright",
+        "colophon",
+        "credits",
+        "legal",
+        "acknowledgments",
+        "acknowledgements",
+        "author's note",
+        "authors' note",
+        "translator's note",
+        "translator's notes",
+        "translators' note",
+        "translators' notes",
+        "about the author",
+        "about the publisher",
+        "about the translator",
+        "newsletter",
+        "sign up",
+        "signup",
+        "stay up to date",
+        "preview",
+        "excerpt",
+        "teaser",
+        "next volume",
+        "about this ",
+        "about j-novel",
+        "about yen ",
+        "about seven seas",
+        "about kodansha",
+        "about viz",
+        "about one peace",
+        "about cross infinite",
+        "about tentai",
+        "about hanashi",
+        "about square enix",
+        "also by ",
+        "more from ",
+        "other books by ",
+        "mailing list",
+        "thank you for reading",
+    ];
+
+    for &kw in EXACT_OR_HEAD {
+        if let Some(rest) = norm.strip_prefix(kw)
+            && (rest.is_empty()
+                || rest.starts_with(" -")
+                || rest
+                    .trim_start()
+                    .starts_with([':', '–', '—', '(', '/', '.', '：'])
+                || rest
+                    .strip_prefix(' ')
+                    .is_some_and(|after| after.starts_with(|c: char| c.is_ascii_digit())))
+        {
+            return true;
+        }
+    }
+
+    const SPACE_PREFIXES: &[&str] = &[
+        "prologue ",
+        "epilogue ",
+        "interlude ",
+        "afterword ",
+        "foreword ",
+        "preface ",
+        "appendix ",
+        "bonus ",
+        "side story ",
+        "short story ",
+        "extra story ",
+        "extra chapter",
+        "copyright ",
+        "color illustration",
+        "colour illustration",
+        "color insert",
+        "colour insert",
+        "about the ",
+        "translator's note",
+        "author's note",
+        "preview of ",
+        "excerpt from ",
+        "stay up to date",
+    ];
+
+    if SPACE_PREFIXES.iter().any(|p| norm.starts_with(p)) {
+        return true;
+    }
+
+    const CJK_PREFIXES: &[&str] = &[
+        "表紙",
+        "カバー",
+        "口絵",
+        "イラスト",
+        "目次",
+        "プロローグ",
+        "序章",
+        "まえがき",
+        "はじめに",
+        "幕間",
+        "閑話",
+        "番外編",
+        "特典",
+        "エピローグ",
+        "終章",
+        "あとがき",
+        "おわりに",
+        "奥付",
+        "著作権",
+    ];
+
+    CJK_PREFIXES.iter().any(|p| norm.starts_with(p))
+}
+
+fn strip_subtitle(title: &str) -> &str {
+    let trimmed = title.trim();
+    let split_pos = trimmed
+        .find([':', '—', '–', '：'])
+        .into_iter()
+        .chain(trimmed.find(" - "))
+        .min();
+    match split_pos {
+        Some(pos) if !trimmed[..pos].trim().is_empty() => trimmed[..pos].trim(),
+        _ => trimmed,
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    let trimmed_end = out.trim_end().len();
+    out.truncate(trimmed_end);
+    out.push('…');
+    out
 }
 
 fn parse_nav_toc(bytes: &[u8], nav_path: &str) -> HashMap<String, String> {
@@ -1095,6 +1424,64 @@ mod tests {
         assert_eq!(
             map.get("text/chapter1.xhtml").map(String::as_str),
             Some("Chapter 1: Maomao")
+        );
+    }
+
+    #[test]
+    fn non_chapters_are_excluded_from_chapter_numbering() {
+        let img = |p: &str| {
+            vec![EpubBlock::Image {
+                path: p.to_string(),
+            }]
+        };
+        let para = |t: &str| {
+            vec![EpubBlock::Paragraph {
+                spans: vec![TextSpan {
+                    text: t.to_string(),
+                    bold: false,
+                    italic: false,
+                }],
+                blockquote: false,
+            }]
+        };
+        let make = |title: &str, blocks: Vec<EpubBlock>| EpubChapter {
+            title: title.to_string(),
+            blocks,
+            chapter_number: None,
+        };
+
+        let mut chapters = vec![
+            make("Cover", img("Images/Cover.jpg")),
+            make("Prologue: Awakening", para("Prologue text")),
+            make("Chapter 1: Maomao", para("Ch 1")),
+            make("Chapter 2: Covert Operations", para("Ch 2")),
+            make("Interlude: Meanwhile", para("Interlude")),
+            make("Chapter 3: Jinshi", para("Ch 3")),
+            make("Epilogue: The Eunuch and the Courtesan", para("Epilogue")),
+            make("Color Illustrations", img("Images/FM1.jpg")),
+            make("Bonus Translator’s Notes", para("Notes")),
+            make("About J-Novel Club", para("Publisher info")),
+            make("Copyright", para("Copyright")),
+        ];
+
+        let count = assign_chapter_numbers(&mut chapters, Some("J-Novel Club"));
+        let nums: Vec<Option<usize>> = chapters.iter().map(|c| c.chapter_number).collect();
+        assert_eq!(count, 3);
+        assert_eq!(
+            nums,
+            vec![
+                None,
+                None,
+                Some(1),
+                Some(2),
+                None,
+                Some(3),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
         );
     }
 }

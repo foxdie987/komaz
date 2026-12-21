@@ -39,6 +39,7 @@ pub(super) struct ResumeTarget {
     pub path: PathBuf,
     pub page: usize,
     pub epub_block: usize,
+    pub epub_label: Option<String>,
 }
 
 pub struct CbzApp {
@@ -91,6 +92,7 @@ impl CbzApp {
             path,
             page: state.last_page,
             epub_block: state.last_epub_block,
+            epub_label: state.last_epub_label,
         });
 
         let mut cjk_fonts_loaded = false;
@@ -858,20 +860,28 @@ impl CbzApp {
     }
 
     pub(super) fn save_state(&self) {
-        let (last_file, last_page, last_epub_block) =
+        let (last_file, last_page, last_epub_block, last_epub_label) =
             if self.settings.resume_mode == ResumeMode::Off {
-                (None, 0, 0)
+                (None, 0, 0, None)
             } else if let Some(ref file) = self.current_file {
-                let block = if self.is_epub_mode() {
-                    self.epub_anchor_block()
+                let (block, label) = if let Some(ref book) = self.epub_book {
+                    (
+                        self.epub_anchor_block(),
+                        Some(book.resume_section_label(self.current_page)),
+                    )
                 } else {
-                    0
+                    (0, None)
                 };
-                (Some(file.clone()), self.current_page, block)
+                (Some(file.clone()), self.current_page, block, label)
             } else if let Some(ref target) = self.resume_target {
-                (Some(target.path.clone()), target.page, target.epub_block)
+                (
+                    Some(target.path.clone()),
+                    target.page,
+                    target.epub_block,
+                    target.epub_label.clone(),
+                )
             } else {
-                (None, 0, 0)
+                (None, 0, 0, None)
             };
 
         let state = AppState {
@@ -879,6 +889,7 @@ impl CbzApp {
             last_file,
             last_page,
             last_epub_block,
+            last_epub_label,
         };
         state.save();
     }

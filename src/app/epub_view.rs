@@ -542,19 +542,20 @@ impl CbzApp {
                     egui::vec2(total_w, footer_h),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
+                        let section_label = self
+                            .epub_book
+                            .as_ref()
+                            .map(|b| b.section_label(current, 48))
+                            .unwrap_or_else(|| format!("Ch. {} / {}", current + 1, total));
                         let footer_label = if is_illustration {
                             format!(
-                                "Ch. {} / {}  •  Illustration ({} / {})",
-                                current + 1,
-                                total,
+                                "{section_label}  •  Illustration ({} / {})",
                                 spread + 1,
                                 total_spreads
                             )
                         } else {
                             format!(
-                                "Ch. {} / {}  •  Spread {} / {}",
-                                current + 1,
-                                total,
+                                "{section_label}  •  Spread {} / {}",
                                 spread + 1,
                                 total_spreads
                             )

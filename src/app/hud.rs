@@ -263,14 +263,20 @@ impl CbzApp {
             let slider =
                 egui::Slider::new(&mut page_display, 1..=self.total_pages).show_value(false);
 
-            ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(80.0);
+            let label_reserve = if self.is_epub_mode() { 155.0 } else { 130.0 };
+            ui.spacing_mut().slider_width = (ui.available_width() - label_reserve).max(80.0);
             let resp = ui.add(slider);
             if resp.changed() {
                 self.go_to_page(page_display - 1);
             }
 
             let page_label = if self.is_epub_mode() {
-                format!("Ch. {} / {}", self.current_page + 1, self.total_pages)
+                self.epub_book
+                    .as_ref()
+                    .map(|b| b.short_section_label(self.current_page))
+                    .unwrap_or_else(|| {
+                        format!("Ch. {} / {}", self.current_page + 1, self.total_pages)
+                    })
             } else {
                 match self.spread_mode {
                     SpreadMode::Double if self.current_page + 1 < self.total_pages => {

@@ -41,7 +41,10 @@ impl CbzApp {
                         .and_then(|n| n.to_str())
                         .unwrap_or(if is_book { "last book" } else { "last comic" });
                     let location = if is_book {
-                        format!("Ch. {}", target.page + 1)
+                        target
+                            .epub_label
+                            .clone()
+                            .unwrap_or_else(|| format!("Ch. {}", target.page + 1))
                     } else {
                         format!("Page {}", target.page + 1)
                     };
