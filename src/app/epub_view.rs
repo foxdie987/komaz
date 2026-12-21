@@ -1,7 +1,7 @@
 use super::CbzApp;
 use crate::decode::{self, DecodedPixels, MAX_TEX_DIM};
 use crate::epub::{EpubBlock, TextSpan};
-use crate::state::{EpubColumns, PageNavMode};
+use crate::state::{EpubColumns, EpubFont, PageNavMode};
 use fast_image_resize::Resizer;
 use std::collections::{HashMap, HashSet};
 
@@ -9,10 +9,17 @@ const BLOCKQUOTE_INDENT: f32 = 20.0;
 
 #[derive(Clone, Copy)]
 struct EpubTextStyle {
+    font: EpubFont,
     font_size: f32,
     line_height: f32,
     body_color: egui::Color32,
     heading_color: egui::Color32,
+}
+
+impl EpubTextStyle {
+    fn font_id(self, size: f32) -> egui::FontId {
+        egui::FontId::new(size, super::fonts::epub_font_family(self.font))
+    }
 }
 
 enum EpubSpread {
@@ -49,6 +56,7 @@ pub(super) struct EpubPageLayout {
     col_w_px: u32,
     col_h_px: u32,
     ppp_hundredths: u32,
+    font: EpubFont,
     font_size_tenths: u32,
     line_height_hundredths: u32,
     loaded_images: usize,
@@ -184,6 +192,7 @@ impl CbzApp {
                 && c.col_w_px == col_w_px
                 && c.col_h_px == col_h_px
                 && c.ppp_hundredths == ppp_hundredths
+                && c.font == style.font
                 && c.font_size_tenths == font_size_tenths
                 && c.line_height_hundredths == line_height_hundredths
                 && c.loaded_images == loaded_images
@@ -287,6 +296,7 @@ impl CbzApp {
             col_w_px,
             col_h_px,
             ppp_hundredths,
+            font: style.font,
             font_size_tenths,
             line_height_hundredths,
             loaded_images,
@@ -361,6 +371,7 @@ impl CbzApp {
         let (_bg, body_color, heading_color) = self.settings.epub_theme.colors();
         let font_size = self.settings.epub_font_size;
         let style = EpubTextStyle {
+            font: self.settings.epub_font,
             font_size,
             line_height: font_size * self.settings.epub_line_height,
             body_color,
@@ -899,7 +910,7 @@ fn make_heading_job(
         text,
         0.0,
         egui::TextFormat {
-            font_id: egui::FontId::proportional(style.font_size * scale),
+            font_id: style.font_id(style.font_size * scale),
             color: style.heading_color,
             ..Default::default()
         },
@@ -921,7 +932,7 @@ fn make_paragraph_job(
     };
     for span in spans {
         let fmt = egui::TextFormat {
-            font_id: egui::FontId::proportional(style.font_size),
+            font_id: style.font_id(style.font_size),
             line_height: Some(style.line_height),
             color: if span.bold {
                 style.heading_color

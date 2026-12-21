@@ -1,4 +1,18 @@
+use crate::state::EpubFont;
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+fn epub_serif_name() -> Arc<str> {
+    static NAME: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(NAME.get_or_init(|| Arc::from("epub_serif")))
+}
+
+pub(super) fn epub_font_family(font: EpubFont) -> egui::FontFamily {
+    match font {
+        EpubFont::Sans => egui::FontFamily::Proportional,
+        EpubFont::Serif => egui::FontFamily::Name(epub_serif_name()),
+    }
+}
 
 pub(super) fn install_base_fallback_fonts(ctx: &egui::Context) {
     if let Some(fonts) = build_font_definitions(false) {
@@ -30,11 +44,18 @@ pub(super) fn has_cjk_chars(text: &str) -> bool {
     })
 }
 
+#[cfg(target_os = "windows")]
+type FontGroup = (&'static str, Vec<PathBuf>);
+#[cfg(target_os = "windows")]
+type FontGroups = Vec<FontGroup>;
+#[cfg(target_os = "windows")]
+type FontPaths = Vec<PathBuf>;
+
 fn build_font_definitions(include_cjk: bool) -> Option<egui::FontDefinitions> {
     let mut fonts = egui::FontDefinitions::default();
 
     #[cfg(target_os = "windows")]
-    let (primary_groups, cjk_paths): (Vec<(&str, Vec<PathBuf>)>, Vec<PathBuf>) = {
+    let (primary_groups, serif_paths, cjk_paths): (FontGroups, FontPaths, FontPaths) = {
         let windir = std::env::var_os("WINDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -43,6 +64,11 @@ fn build_font_definitions(include_cjk: bool) -> Option<egui::FontDefinitions> {
             vec![
                 ("sys_segoe_ui", vec![dir.join("segoeui.ttf")]),
                 ("sys_segoe_sym", vec![dir.join("seguisym.ttf")]),
+            ],
+            vec![
+                dir.join("georgia.ttf"),
+                dir.join("cambria.ttc"),
+                dir.join("times.ttf"),
             ],
             vec![
                 dir.join("YuGothR.ttc"),
@@ -54,7 +80,11 @@ fn build_font_definitions(include_cjk: bool) -> Option<egui::FontDefinitions> {
     };
 
     #[cfg(target_os = "macos")]
-    let (primary_groups, cjk_paths): (Vec<(&str, Vec<PathBuf>)>, Vec<PathBuf>) = (
+    let (primary_groups, serif_paths, cjk_paths): (
+        Vec<(&str, Vec<PathBuf>)>,
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+    ) = (
         vec![
             (
                 "sys_sans",
@@ -69,6 +99,11 @@ fn build_font_definitions(include_cjk: bool) -> Option<egui::FontDefinitions> {
             ),
         ],
         vec![
+            PathBuf::from("/System/Library/Fonts/Supplemental/Georgia.ttf"),
+            PathBuf::from("/Library/Fonts/Georgia.ttf"),
+            PathBuf::from("/System/Library/Fonts/Supplemental/Times New Roman.ttf"),
+        ],
+        vec![
             PathBuf::from("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"),
             PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"),
             PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
@@ -77,7 +112,11 @@ fn build_font_definitions(include_cjk: bool) -> Option<egui::FontDefinitions> {
     );
 
     #[cfg(all(unix, not(target_os = "macos")))]
-    let (primary_groups, cjk_paths): (Vec<(&str, Vec<PathBuf>)>, Vec<PathBuf>) = (
+    let (primary_groups, serif_paths, cjk_paths): (
+        Vec<(&str, Vec<PathBuf>)>,
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+    ) = (
         vec![
             (
                 "sys_dejavu",
@@ -97,6 +136,17 @@ fn build_font_definitions(include_cjk: bool) -> Option<egui::FontDefinitions> {
             ),
         ],
         vec![
+            PathBuf::from("/usr/share/fonts/truetype/msttcorefonts/Georgia.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/msttcorefonts/georgia.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/noto/NotoSerif-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
+            PathBuf::from("/usr/share/fonts/TTF/DejaVuSerif.ttf"),
+            PathBuf::from("/usr/share/fonts/dejavu-serif-fonts/DejaVuSerif.ttf"),
+        ],
+        vec![
             PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
             PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
             PathBuf::from("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"),
@@ -104,7 +154,6 @@ fn build_font_definitions(include_cjk: bool) -> Option<egui::FontDefinitions> {
         ],
     );
 
-    let mut base_added = false;
     let mut register = |name: &str, bytes: Vec<u8>, include_monospace: bool| {
         fonts
             .font_data
@@ -127,14 +176,13 @@ fn build_font_definitions(include_cjk: bool) -> Option<egui::FontDefinitions> {
         for path in candidates {
             if let Ok(bytes) = std::fs::read(&path) {
                 register(name, bytes, true);
-                base_added = true;
                 break;
             }
         }
     }
 
-    let mut cjk_added = false;
     if include_cjk {
+        let mut cjk_added = false;
         for path in cjk_paths {
             if let Ok(bytes) = std::fs::read(&path) {
                 register("sys_cjk", bytes, false);
@@ -147,5 +195,24 @@ fn build_font_definitions(include_cjk: bool) -> Option<egui::FontDefinitions> {
         }
     }
 
-    (base_added || cjk_added).then_some(fonts)
+    // Build dedicated EPUB serif family (Georgia -> OS serif -> full Proportional fallback chain).
+    let mut serif_chain = Vec::new();
+    for path in serif_paths {
+        if let Ok(bytes) = std::fs::read(&path) {
+            fonts.font_data.insert(
+                "sys_serif".to_owned(),
+                egui::FontData::from_owned(bytes).into(),
+            );
+            serif_chain.push("sys_serif".to_owned());
+            break;
+        }
+    }
+    if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional) {
+        serif_chain.extend(prop.iter().cloned());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(epub_serif_name()), serif_chain);
+
+    Some(fonts)
 }

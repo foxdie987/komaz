@@ -1,6 +1,8 @@
 use super::CbzApp;
 use crate::hotkeys::{self, Action};
-use crate::state::{AppSettings, EpubColumns, PageNavMode, PanMode, ReaderTheme, ResumeMode};
+use crate::state::{
+    AppSettings, EpubColumns, EpubFont, PageNavMode, PanMode, ReaderTheme, ResumeMode,
+};
 
 const GITHUB_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
@@ -113,6 +115,25 @@ impl CbzApp {
                                 });
                                 ui.end_row();
 
+                                ui.label("EPUB font:");
+                                ui.horizontal(|ui| {
+                                    let prev = self.settings.epub_font;
+                                    ui.radio_value(
+                                        &mut self.settings.epub_font,
+                                        EpubFont::Sans,
+                                        "Sans",
+                                    );
+                                    ui.radio_value(
+                                        &mut self.settings.epub_font,
+                                        EpubFont::Serif,
+                                        "Georgia (Serif)",
+                                    );
+                                    if self.settings.epub_font != prev {
+                                        self.relayout_epub_anchored();
+                                    }
+                                });
+                                ui.end_row();
+
                                 ui.label("EPUB font size:");
                                 ui.add(
                                     egui::Slider::new(
@@ -172,8 +193,11 @@ impl CbzApp {
                 ui.horizontal(|ui| {
                     if ui.button("Reset Defaults").clicked() {
                         let prev_cols = self.settings.epub_columns;
+                        let prev_font = self.settings.epub_font;
                         self.settings = AppSettings::default();
-                        if self.settings.epub_columns != prev_cols {
+                        if self.settings.epub_columns != prev_cols
+                            || self.settings.epub_font != prev_font
+                        {
                             self.relayout_epub_anchored();
                         }
                     }

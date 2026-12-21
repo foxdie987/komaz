@@ -54,6 +54,12 @@ pub enum EpubColumns {
     Double,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EpubFont {
+    Sans,
+    Serif,
+}
+
 impl EpubColumns {
     pub fn label(self) -> &'static str {
         match self {
@@ -98,6 +104,7 @@ pub struct AppSettings {
     pub always_show_slider: bool,
     pub resume_mode: ResumeMode,
     pub epub_theme: ReaderTheme,
+    pub epub_font: EpubFont,
     pub epub_columns: EpubColumns,
     pub epub_font_size: f32,
     pub epub_line_height: f32,
@@ -113,6 +120,7 @@ impl Default for AppSettings {
             always_show_slider: false,
             resume_mode: ResumeMode::Prompt,
             epub_theme: ReaderTheme::Dark,
+            epub_font: EpubFont::Sans,
             epub_columns: EpubColumns::Double,
             epub_font_size: 19.0,
             epub_line_height: 1.55,
