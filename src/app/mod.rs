@@ -71,6 +71,7 @@ pub struct CbzApp {
     epub_book: Option<EpubBook>,
     epub_textures: HashMap<String, Option<egui::TextureHandle>>,
     show_toc: bool,
+    toc_scroll_to_current: bool,
     epub_scroll_to_top: bool,
     epub_spread: usize,
     epub_current_block: usize,
@@ -138,6 +139,7 @@ impl CbzApp {
             epub_book: None,
             epub_textures: HashMap::new(),
             show_toc: false,
+            toc_scroll_to_current: false,
             epub_scroll_to_top: false,
             epub_spread: 0,
             epub_current_block: 0,
@@ -181,6 +183,7 @@ impl CbzApp {
         self.epub_book = None;
         self.epub_textures.clear();
         self.show_toc = false;
+        self.toc_scroll_to_current = false;
         self.nav_times.clear();
         self.reset_epub_layout();
         self.epub_scroll_to_top = false;
@@ -836,7 +839,9 @@ impl CbzApp {
                 Action::ToggleSettings => self.toggle_settings(),
                 Action::ToggleAbout => self.toggle_about(),
                 Action::Escape => {
-                    if self.is_fullscreen(ctx) {
+                    if self.show_toc {
+                        self.show_toc = false;
+                    } else if self.is_fullscreen(ctx) {
                         self.set_fullscreen(ctx, false);
                     } else if let Some(id) = ctx.memory(|m| m.focused()) {
                         ctx.memory_mut(|m| m.surrender_focus(id));

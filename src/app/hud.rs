@@ -32,6 +32,7 @@ impl CbzApp {
                         .clicked()
                     {
                         self.show_toc = !self.show_toc;
+                        self.toc_scroll_to_current = self.show_toc;
                     }
 
                     if ui
@@ -77,6 +78,7 @@ impl CbzApp {
                         .clicked()
                     {
                         self.settings.epub_theme = self.settings.epub_theme.next();
+                        self.save_state();
                     }
                 } else {
                     let spread_label = match self.spread_mode {

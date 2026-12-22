@@ -149,6 +149,7 @@ impl CbzApp {
 
         let mut selected: Option<usize> = None;
         let current = self.current_page;
+        let scroll_to_current = std::mem::take(&mut self.toc_scroll_to_current);
 
         egui::Panel::left("epub_toc")
             .default_size(240.0)
@@ -160,10 +161,11 @@ impl CbzApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if let Some(book) = self.epub_book.as_ref() {
                         for (idx, chapter) in book.chapters.iter().enumerate() {
-                            if ui
-                                .selectable_label(idx == current, &chapter.title)
-                                .clicked()
-                            {
+                            let resp = ui.selectable_label(idx == current, &chapter.title);
+                            if idx == current && scroll_to_current {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if resp.clicked() {
                                 selected = Some(idx);
                             }
                         }
@@ -385,14 +387,15 @@ impl CbzApp {
         let avail_h = ui.available_height();
         let use_two_col = self.settings.epub_columns == EpubColumns::Double && avail_w >= 640.0;
         let show_nav_buttons = self.settings.page_nav_mode == PageNavMode::ArrowButtons;
-        let dock_slider = self.show_hud && self.settings.always_show_slider && self.total_pages > 0;
-        // Reserve extra clearance only when Arrow Buttons are shown above a floating bottom slider.
+        let floating_slider_possible = !self.show_toc
+            && !(self.show_hud && self.settings.always_show_slider && self.total_pages > 0);
+        // Reserve extra clearance only when Arrow Buttons sit above a floating bottom slider.
         let bottom_clearance = if !show_nav_buttons {
             12.0
-        } else if dock_slider {
-            20.0
-        } else {
+        } else if floating_slider_possible {
             84.0
+        } else {
+            20.0
         };
 
         if use_two_col {
@@ -812,8 +815,7 @@ impl CbzApp {
             );
             let col_w_est = max_width.min((viewport_rect.width() - 48.0).max(240.0));
             let side_margin = ((viewport_rect.width() - col_w_est) * 0.5).max(16.0);
-            let min_zone = (click_rect.width() * 0.08).clamp(40.0, 64.0);
-            let zone_w = side_margin.max(min_zone);
+            let zone_w = side_margin.max(28.0);
             self.handle_epub_click_zones(ui, click_rect, zone_w, current > 0, current + 1 < total);
         }
     }
