@@ -6,11 +6,12 @@ use quick_xml::events::BytesStart;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use zip::ZipArchive;
 
 const MAX_PREALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_READER_POOL: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct TextSpan {
@@ -43,7 +44,8 @@ pub struct EpubChapter {
 }
 
 pub struct EpubBook {
-    archive: Mutex<ZipArchive<BufReader<File>>>,
+    path: PathBuf,
+    readers: Mutex<Vec<ZipArchive<BufReader<File>>>>,
     lower_index: HashMap<String, usize>,
     pub title: Option<String>,
     pub author: Option<String>,
@@ -119,7 +121,8 @@ impl EpubBook {
             chapters::assign_chapter_numbers(&mut chapters, opf.publisher.as_deref());
 
         Ok(Self {
-            archive: Mutex::new(archive),
+            path: path.to_path_buf(),
+            readers: Mutex::new(vec![archive]),
             lower_index,
             title: opf.title,
             author: opf.author,
@@ -137,9 +140,26 @@ impl EpubBook {
     }
 
     pub fn read_resource(&self, entry_path: &str) -> Result<Vec<u8>, String> {
-        let mut archive = self.archive.lock().unwrap_or_else(|e| e.into_inner());
-        read_zip_entry(&mut archive, &self.lower_index, entry_path)
-            .ok_or_else(|| format!("Resource '{entry_path}' not found in EPUB"))
+        let mut reader = match self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            Some(r) => r,
+            None => {
+                let file =
+                    File::open(&self.path).map_err(|e| format!("Failed to open EPUB: {e}"))?;
+                ZipArchive::new(BufReader::new(file))
+                    .map_err(|e| format!("Failed to read EPUB archive: {e}"))?
+            }
+        };
+
+        let result = read_zip_entry(&mut reader, &self.lower_index, entry_path);
+
+        {
+            let mut pool = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < MAX_READER_POOL {
+                pool.push(reader);
+            }
+        }
+
+        result.ok_or_else(|| format!("Resource '{entry_path}' not found in EPUB"))
     }
 
     /// Label for the wide 2-column footer (e.g. "Ch. 1 / 31" or "Epilogue: ...").

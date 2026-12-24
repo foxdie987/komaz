@@ -9,13 +9,14 @@ use crate::cache::{
     VRAM_CACHE_MAX_PAGES, needs_redecode_dims,
 };
 use crate::decode::MAX_TEX_DIM;
-use crate::epub::EpubBook;
+use crate::epub::{EpubBlock, EpubBook};
 use crate::hotkeys::{self, Action};
-use crate::loader::{PageJob, PageLoader, WorkerEvent};
+use crate::loader::{EpubImageJob, PageJob, PageLoader, WorkerEvent};
 use crate::state::{AppSettings, AppState, EpubColumns, ResumeMode};
 use epub_view::EpubPageLayout;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Prefetch window around `current_page` (aligned with `archive.rs` stream lookahead).
@@ -24,6 +25,10 @@ const PREFETCH_AHEAD_BASE: usize = 6;
 const PREFETCH_AHEAD_MAX: usize = 12;
 const RAPID_NAV_WINDOW: Duration = Duration::from_millis(800);
 const MAX_UPLOADS_PER_FRAME: usize = 2;
+const EPUB_CACHE_MAX_IMAGES: usize = 32;
+const EPUB_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+const EPUB_PREFETCH_NEXT_IMAGES: usize = 4;
+const EPUB_PREFETCH_PREV_IMAGES: usize = 2;
 
 const MIN_TARGET_H: u32 = 256;
 const ZOOM_SETTLE: Duration = Duration::from_millis(150);
@@ -32,6 +37,39 @@ const ZOOM_SETTLE: Duration = Duration::from_millis(150);
 enum SpreadMode {
     Single,
     Double,
+}
+
+pub(super) enum EpubImageState {
+    Ready {
+        texture: egui::TextureHandle,
+        vram_bytes: usize,
+        last_used: u64,
+    },
+    Failed {
+        message: String,
+        last_used: u64,
+    },
+}
+
+impl EpubImageState {
+    fn vram_bytes(&self) -> usize {
+        match self {
+            Self::Ready { vram_bytes, .. } => *vram_bytes,
+            Self::Failed { .. } => 0,
+        }
+    }
+
+    fn last_used(&self) -> u64 {
+        match self {
+            Self::Ready { last_used, .. } | Self::Failed { last_used, .. } => *last_used,
+        }
+    }
+
+    fn touch(&mut self, tick: u64) {
+        match self {
+            Self::Ready { last_used, .. } | Self::Failed { last_used, .. } => *last_used = tick,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -68,8 +106,12 @@ pub struct CbzApp {
     pending_resume_page: Option<usize>,
     pending_resume_block: Option<usize>,
     resume_target: Option<ResumeTarget>,
-    epub_book: Option<EpubBook>,
-    epub_textures: HashMap<String, Option<egui::TextureHandle>>,
+    epub_book: Option<Arc<EpubBook>>,
+    epub_textures: HashMap<String, EpubImageState>,
+    epub_textures_bytes: usize,
+    epub_textures_rev: u64,
+    epub_lru_tick: u64,
+    pending_epub_uploads: HashMap<String, egui::ColorImage>,
     show_toc: bool,
     toc_scroll_to_current: bool,
     epub_scroll_to_top: bool,
@@ -138,6 +180,10 @@ impl CbzApp {
             page_errors: HashMap::new(),
             epub_book: None,
             epub_textures: HashMap::new(),
+            epub_textures_bytes: 0,
+            epub_textures_rev: 0,
+            epub_lru_tick: 0,
+            pending_epub_uploads: HashMap::new(),
             show_toc: false,
             toc_scroll_to_current: false,
             epub_scroll_to_top: false,
@@ -181,12 +227,20 @@ impl CbzApp {
         self.status_msg = Some(format!("Loading {}...", path.display()));
         self.loader.open(self.generation, path);
         self.epub_book = None;
-        self.epub_textures.clear();
+        self.clear_epub_image_cache();
         self.show_toc = false;
         self.toc_scroll_to_current = false;
         self.nav_times.clear();
         self.reset_epub_layout();
         self.epub_scroll_to_top = false;
+    }
+
+    fn clear_epub_image_cache(&mut self) {
+        self.epub_textures.clear();
+        self.epub_textures_bytes = 0;
+        self.epub_textures_rev = self.epub_textures_rev.wrapping_add(1);
+        self.epub_lru_tick = 0;
+        self.pending_epub_uploads.clear();
     }
 
     fn pick_file(&mut self) {
@@ -327,16 +381,19 @@ impl CbzApp {
         self.epub_pending_scroll_y = None;
         if target != self.current_page {
             self.current_page = target;
-            self.epub_textures.clear();
             self.epub_scroll_to_top = true;
             self.epub_spread = 0;
             self.epub_current_block = 0;
             self.epub_jump_to_last_spread = jump_to_end;
             self.epub_layout_cache = None;
+            self.sync_epub_images();
             self.save_state();
         } else if jump_to_end {
             self.epub_spread = self.epub_total_spreads().saturating_sub(1);
             self.epub_jump_to_last_spread = self.epub_layout_cache.is_none();
+            if self.current_epub_chapter_has_missing_images() {
+                self.sync_epub_images();
+            }
         } else {
             self.epub_spread = 0;
             self.epub_current_block = 0;
@@ -367,6 +424,9 @@ impl CbzApp {
             let total_spreads = self.epub_total_spreads();
             if self.epub_spread + 1 < total_spreads {
                 self.epub_spread += 1;
+                if self.current_epub_chapter_has_missing_images() {
+                    self.sync_epub_images();
+                }
                 return;
             }
         }
@@ -377,6 +437,9 @@ impl CbzApp {
         if self.is_epub_two_col() {
             if self.epub_spread > 0 {
                 self.epub_spread -= 1;
+                if self.current_epub_chapter_has_missing_images() {
+                    self.sync_epub_images();
+                }
                 return;
             }
             if self.current_page > 0 {
@@ -385,6 +448,260 @@ impl CbzApp {
             return;
         }
         self.go_to_page(self.current_page.saturating_sub(self.step_size()));
+    }
+
+    fn next_epub_lru_tick(&mut self) -> u64 {
+        self.epub_lru_tick = self.epub_lru_tick.wrapping_add(1);
+        self.epub_lru_tick
+    }
+
+    fn chapter_uses_image(&self, chapter_idx: usize, path: &str) -> bool {
+        self.epub_book
+            .as_ref()
+            .and_then(|b| b.chapters.get(chapter_idx))
+            .is_some_and(|ch| {
+                ch.blocks
+                    .iter()
+                    .any(|b| matches!(b, EpubBlock::Image { path: p } if p == path))
+            })
+    }
+
+    fn current_epub_chapter_has_missing_images(&self) -> bool {
+        let Some(book) = self.epub_book.as_ref() else {
+            return false;
+        };
+        let Some(chapter) = book.chapters.get(self.current_page) else {
+            return false;
+        };
+        chapter.blocks.iter().any(|b| {
+            matches!(
+                b,
+                EpubBlock::Image { path }
+                    if !self.epub_textures.contains_key(path)
+                        && !self.pending_epub_uploads.contains_key(path)
+            )
+        })
+    }
+
+    fn prioritized_current_epub_images(&self) -> Vec<String> {
+        let Some(book) = self.epub_book.as_ref() else {
+            return Vec::new();
+        };
+        let Some(chapter) = book.chapters.get(self.current_page) else {
+            return Vec::new();
+        };
+
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut out = Vec::new();
+
+        if self.epub_jump_to_last_spread {
+            for b in chapter.blocks.iter().rev() {
+                if let EpubBlock::Image { path } = b
+                    && seen.insert(path.as_str())
+                {
+                    out.push(path.clone());
+                }
+            }
+        } else {
+            let anchor = self.epub_anchor_block().min(chapter.blocks.len());
+            for b in chapter.blocks[anchor..]
+                .iter()
+                .chain(&chapter.blocks[..anchor])
+            {
+                if let EpubBlock::Image { path } = b
+                    && seen.insert(path.as_str())
+                {
+                    out.push(path.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn sync_epub_images(&mut self) {
+        let Some(book) = self.epub_book.clone() else {
+            return;
+        };
+
+        let target_h = self.viewport_height_px.clamp(1600, MAX_TEX_DIM);
+        let current_imgs = self.prioritized_current_epub_images();
+
+        // Touch already-cached images in the active chapter so LRU eviction keeps them.
+        for path in &current_imgs {
+            let tick = self.next_epub_lru_tick();
+            if let Some(entry) = self.epub_textures.get_mut(path) {
+                entry.touch(tick);
+            }
+        }
+
+        let mut window_paths: HashSet<String> = HashSet::new();
+        let mut ordered: Vec<String> = Vec::new();
+
+        for path in current_imgs {
+            if window_paths.insert(path.clone()) {
+                ordered.push(path);
+            }
+        }
+
+        // Lightly prefetch the next and previous chapters' images in the background.
+        if let Some(next_ch) = book.chapters.get(self.current_page + 1) {
+            let mut added = 0;
+            for b in &next_ch.blocks {
+                if let EpubBlock::Image { path } = b
+                    && window_paths.insert(path.clone())
+                {
+                    ordered.push(path.clone());
+                    added += 1;
+                    if added >= EPUB_PREFETCH_NEXT_IMAGES {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(prev_idx) = self.current_page.checked_sub(1)
+            && let Some(prev_ch) = book.chapters.get(prev_idx)
+        {
+            let mut added = 0;
+            for b in prev_ch.blocks.iter().rev() {
+                if let EpubBlock::Image { path } = b
+                    && window_paths.insert(path.clone())
+                {
+                    ordered.push(path.clone());
+                    added += 1;
+                    if added >= EPUB_PREFETCH_PREV_IMAGES {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Drop decoded-but-not-yet-uploaded images outside the active/adjacent window.
+        self.pending_epub_uploads
+            .retain(|path, _| window_paths.contains(path));
+
+        let jobs: Vec<EpubImageJob> = ordered
+            .into_iter()
+            .filter(|path| {
+                !self.epub_textures.contains_key(path)
+                    && !self.pending_epub_uploads.contains_key(path)
+            })
+            .map(|path| EpubImageJob { path, target_h })
+            .collect();
+
+        self.loader.set_epub_jobs(self.generation, jobs);
+    }
+
+    fn insert_epub_texture_state(&mut self, path: String, state: EpubImageState) {
+        let new_bytes = state.vram_bytes();
+        self.epub_textures_bytes = self.epub_textures_bytes.saturating_add(new_bytes);
+        if let Some(old) = self.epub_textures.insert(path.clone(), state) {
+            self.epub_textures_bytes = self.epub_textures_bytes.saturating_sub(old.vram_bytes());
+        }
+        if self.chapter_uses_image(self.current_page, &path) {
+            self.epub_textures_rev = self.epub_textures_rev.wrapping_add(1);
+        }
+        self.evict_epub_textures();
+    }
+
+    fn evict_epub_textures(&mut self) {
+        if self.epub_textures.len() <= EPUB_CACHE_MAX_IMAGES
+            && self.epub_textures_bytes <= EPUB_CACHE_MAX_BYTES
+        {
+            return;
+        }
+
+        let protected: HashSet<String> = self
+            .epub_book
+            .as_ref()
+            .and_then(|b| b.chapters.get(self.current_page))
+            .map(|ch| {
+                ch.blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        EpubBlock::Image { path } => Some(path.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        while self.epub_textures.len() > EPUB_CACHE_MAX_IMAGES
+            || self.epub_textures_bytes > EPUB_CACHE_MAX_BYTES
+        {
+            let victim = self
+                .epub_textures
+                .iter()
+                .filter(|(k, _)| !protected.contains(*k))
+                .min_by_key(|(_, v)| v.last_used())
+                .map(|(k, _)| k.clone());
+
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(removed) = self.epub_textures.remove(&victim) {
+                self.epub_textures_bytes = self
+                    .epub_textures_bytes
+                    .saturating_sub(removed.vram_bytes());
+            }
+        }
+    }
+
+    /// Uploads up to `MAX_UPLOADS_PER_FRAME` decoded EPUB images, current chapter first.
+    fn upload_pending_epub_textures(&mut self, ctx: &egui::Context) {
+        if self.pending_epub_uploads.is_empty() || !self.is_epub_mode() {
+            return;
+        }
+
+        let mut uploaded = 0;
+        let current_paths = self.prioritized_current_epub_images();
+
+        for path in current_paths {
+            if uploaded >= MAX_UPLOADS_PER_FRAME {
+                break;
+            }
+            if let Some(color_img) = self.pending_epub_uploads.remove(&path) {
+                self.upload_one_epub_texture(ctx, path, color_img);
+                uploaded += 1;
+            }
+        }
+
+        while uploaded < MAX_UPLOADS_PER_FRAME && !self.pending_epub_uploads.is_empty() {
+            let Some(path) = self.pending_epub_uploads.keys().next().cloned() else {
+                break;
+            };
+            if let Some(color_img) = self.pending_epub_uploads.remove(&path) {
+                self.upload_one_epub_texture(ctx, path, color_img);
+                uploaded += 1;
+            }
+        }
+
+        if !self.pending_epub_uploads.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn upload_one_epub_texture(
+        &mut self,
+        ctx: &egui::Context,
+        path: String,
+        color_img: egui::ColorImage,
+    ) {
+        let [w, h] = color_img.size;
+        let vram_bytes = w.saturating_mul(h).saturating_mul(4);
+        let texture = ctx.load_texture(
+            format!("epub_{}_{path}", self.generation),
+            color_img,
+            egui::TextureOptions::LINEAR,
+        );
+        let last_used = self.next_epub_lru_tick();
+        self.insert_epub_texture_state(
+            path,
+            EpubImageState::Ready {
+                texture,
+                vram_bytes,
+                last_used,
+            },
+        );
     }
 
     fn can_navigate_sides(&self) -> (bool, bool) {
@@ -690,8 +1007,8 @@ impl CbzApp {
                     self.current_file = Some(path);
                     self.resume_target = None;
                     self.total_pages = book.chapters.len();
-                    self.epub_book = Some(*book);
-                    self.epub_textures.clear();
+                    self.epub_book = Some(book);
+                    self.clear_epub_image_cache();
 
                     let start_ch = self.pending_resume_page.take().unwrap_or(0);
                     let start_block = self.pending_resume_block.take().unwrap_or(0);
@@ -714,7 +1031,25 @@ impl CbzApp {
                         self.epub_scroll_to_top = false;
                     }
                     self.status_msg = None;
+                    self.sync_epub_images();
                     self.save_state();
+                }
+                WorkerEvent::EpubImageReady { path, image, .. } => {
+                    if !self.is_epub_mode() || self.epub_textures.contains_key(&path) {
+                        continue;
+                    }
+                    self.pending_epub_uploads.insert(path, image);
+                }
+                WorkerEvent::EpubImageError { path, message, .. } => {
+                    if !self.is_epub_mode() {
+                        continue;
+                    }
+                    self.pending_epub_uploads.remove(&path);
+                    let last_used = self.next_epub_lru_tick();
+                    self.insert_epub_texture_state(
+                        path,
+                        EpubImageState::Failed { message, last_used },
+                    );
                 }
             }
         }
@@ -911,6 +1246,7 @@ impl eframe::App for CbzApp {
         }
         self.handle_input(&ctx);
         self.upload_pending_textures(&ctx);
+        self.upload_pending_epub_textures(&ctx);
 
         let toc_open = self.is_epub_mode() && self.show_toc;
         let dock_slider =

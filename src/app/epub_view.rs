@@ -1,9 +1,7 @@
-use super::CbzApp;
-use crate::decode::{self, DecodedPixels, MAX_TEX_DIM};
+use super::{CbzApp, EpubImageState};
 use crate::epub::{EpubBlock, TextSpan};
 use crate::state::{EpubColumns, EpubFont, PageNavMode};
-use fast_image_resize::Resizer;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 const BLOCKQUOTE_INDENT: f32 = 20.0;
 
@@ -59,7 +57,7 @@ pub(super) struct EpubPageLayout {
     font: EpubFont,
     font_size_tenths: u32,
     line_height_hundredths: u32,
-    loaded_images: usize,
+    textures_rev: u64,
     spreads: Vec<EpubSpread>,
     last_rendered_spread: Option<usize>,
 }
@@ -86,60 +84,6 @@ impl CbzApp {
             return block;
         }
         self.epub_current_block
-    }
-
-    fn ensure_epub_chapter_images(&mut self, ctx: &egui::Context) {
-        let Some(book) = self.epub_book.as_ref() else {
-            return;
-        };
-        let Some(chapter) = book.chapters.get(self.current_page) else {
-            return;
-        };
-
-        let mut seen = HashSet::new();
-        let missing: Vec<String> = chapter
-            .blocks
-            .iter()
-            .filter_map(|b| match b {
-                EpubBlock::Image { path }
-                    if !self.epub_textures.contains_key(path) && seen.insert(path.as_str()) =>
-                {
-                    Some(path.clone())
-                }
-                _ => None,
-            })
-            .collect();
-
-        if missing.is_empty() {
-            return;
-        }
-
-        let target_h = self.viewport_height_px.clamp(1600, MAX_TEX_DIM);
-        let mut resizer = Resizer::new();
-        for img_path in missing {
-            let tex = book
-                .read_resource(&img_path)
-                .ok()
-                .and_then(|bytes| {
-                    decode::decode_and_downscale(&bytes, 0, target_h, &mut resizer).ok()
-                })
-                .map(|decoded| {
-                    let size = [decoded.width as usize, decoded.height as usize];
-                    let color_img = match decoded.pixels {
-                        DecodedPixels::Luma8(buf) => egui::ColorImage::from_gray(size, &buf),
-                        DecodedPixels::Rgb8(buf) => egui::ColorImage::from_rgb(size, &buf),
-                        DecodedPixels::Rgba8(buf) => {
-                            egui::ColorImage::from_rgba_unmultiplied(size, &buf)
-                        }
-                    };
-                    ctx.load_texture(
-                        format!("epub_{}_{img_path}", self.generation),
-                        color_img,
-                        egui::TextureOptions::LINEAR,
-                    )
-                });
-            self.epub_textures.insert(img_path, tex);
-        }
     }
 
     pub(super) fn draw_epub_toc(&mut self, ui: &mut egui::Ui) {
@@ -186,7 +130,8 @@ impl CbzApp {
         let font_size_tenths = (style.font_size * 10.0).round().max(1.0) as u32;
         let line_height_hundredths =
             (self.settings.epub_line_height * 100.0).round().max(1.0) as u32;
-        let loaded_images = self.epub_textures.len();
+
+        let textures_rev = self.epub_textures_rev;
 
         let cache_valid = self.epub_layout_cache.as_ref().is_some_and(|c| {
             c.generation == self.generation
@@ -197,7 +142,7 @@ impl CbzApp {
                 && c.font == style.font
                 && c.font_size_tenths == font_size_tenths
                 && c.line_height_hundredths == line_height_hundredths
-                && c.loaded_images == loaded_images
+                && c.textures_rev == textures_rev
         });
 
         if cache_valid {
@@ -240,18 +185,28 @@ impl CbzApp {
                 }
             };
 
+            let all_images = chapter
+                .blocks
+                .iter()
+                .all(|b| matches!(b, EpubBlock::Image { .. }));
+
             for (idx, block) in chapter.blocks.iter().enumerate() {
-                if let EpubBlock::Image { path } = block
-                    && let Some(Some(tex)) = self.epub_textures.get(path)
-                    && is_feature_illustration(&chapter.blocks, tex, col_w, col_h, ppp)
-                {
-                    if !cur_col.is_empty() {
-                        pending_cols.push(std::mem::take(&mut cur_col));
-                        used_h = 0.0;
+                if let EpubBlock::Image { path } = block {
+                    let is_feature = match self.epub_textures.get(path) {
+                        Some(EpubImageState::Ready { texture, .. }) => {
+                            all_images || is_feature_illustration(texture, col_w, col_h, ppp)
+                        }
+                        Some(EpubImageState::Failed { .. }) | None => all_images,
+                    };
+                    if is_feature {
+                        if !cur_col.is_empty() {
+                            pending_cols.push(std::mem::take(&mut cur_col));
+                            used_h = 0.0;
+                        }
+                        flush_pending_cols(&mut pending_cols, &mut spreads);
+                        spreads.push(EpubSpread::Illustration { block_idx: idx });
+                        continue;
                     }
-                    flush_pending_cols(&mut pending_cols, &mut spreads);
-                    spreads.push(EpubSpread::Illustration { block_idx: idx });
-                    continue;
                 }
 
                 let h = measure_epub_block_height(
@@ -301,7 +256,7 @@ impl CbzApp {
             font: style.font,
             font_size_tenths,
             line_height_hundredths,
-            loaded_images,
+            textures_rev,
             spreads,
             last_rendered_spread: None,
         });
@@ -368,7 +323,6 @@ impl CbzApp {
 
     pub(super) fn draw_epub_reader(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        self.ensure_epub_chapter_images(&ctx);
 
         let (_bg, body_color, heading_color) = self.settings.epub_theme.colors();
         let font_size = self.settings.epub_font_size;
@@ -462,25 +416,46 @@ impl CbzApp {
                     if let Some(book) = self.epub_book.as_ref()
                         && let Some(chapter) = book.chapters.get(current)
                         && let Some(EpubBlock::Image { path }) = chapter.blocks.get(block_idx)
-                        && let Some(Some(tex)) = self.epub_textures.get(path)
                     {
-                        let sz = tex.size_vec2();
-                        if sz.x > 0.0 && sz.y > 0.0 {
-                            let max_w = (rect.width() - 48.0).max(1.0);
-                            let max_h = rect.height().max(1.0);
-                            let scale = (max_w / sz.x).min(max_h / sz.y);
-                            let draw_sz = sz * scale;
-                            let img_rect = egui::Rect::from_center_size(rect.center(), draw_sz);
-                            let uv = egui::Rect::from_min_max(
-                                egui::pos2(0.0, 0.0),
-                                egui::pos2(1.0, 1.0),
-                            );
-                            ui.painter_at(rect)
-                                .image(tex.id(), img_rect, uv, egui::Color32::WHITE);
+                        let painter = ui.painter_at(rect);
+                        match self.epub_textures.get(path) {
+                            Some(EpubImageState::Ready { texture: tex, .. }) => {
+                                let sz = tex.size_vec2();
+                                if sz.x > 0.0 && sz.y > 0.0 {
+                                    let max_w = (rect.width() - 48.0).max(1.0);
+                                    let max_h = rect.height().max(1.0);
+                                    let scale = (max_w / sz.x).min(max_h / sz.y);
+                                    let draw_sz = sz * scale;
+                                    let img_rect =
+                                        egui::Rect::from_center_size(rect.center(), draw_sz);
+                                    let uv = egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    );
+                                    painter.image(tex.id(), img_rect, uv, egui::Color32::WHITE);
+                                }
+                            }
+                            Some(EpubImageState::Failed { message, .. }) => {
+                                draw_epub_image_status(
+                                    &painter,
+                                    rect,
+                                    &format!("Failed to load illustration: {message}"),
+                                    egui::Color32::LIGHT_RED,
+                                );
+                            }
+                            None => {
+                                draw_epub_image_status(
+                                    &painter,
+                                    rect,
+                                    "Loading illustration...",
+                                    style.body_color,
+                                );
+                            }
                         }
                     }
                     true
                 }
+
                 Some(EpubSpread::TwoColumn { left, right }) => {
                     let blocks = self
                         .epub_book
@@ -833,23 +808,10 @@ fn spread_index_for_block(spreads: &[EpubSpread], target: usize) -> usize {
         .unwrap_or_else(|| spreads.len().saturating_sub(1))
 }
 
-fn is_feature_illustration(
-    chapter_blocks: &[EpubBlock],
-    tex: &egui::TextureHandle,
-    col_w: f32,
-    col_h: f32,
-    ppp: f32,
-) -> bool {
+fn is_feature_illustration(tex: &egui::TextureHandle, col_w: f32, col_h: f32, ppp: f32) -> bool {
     let sz = tex.size_vec2();
     if sz.x <= 0.0 || sz.y <= 0.0 {
         return false;
-    }
-    // Image-only chapters (covers, color insert plates) always display in 1-page mode.
-    if chapter_blocks
-        .iter()
-        .all(|b| matches!(b, EpubBlock::Image { .. }))
-    {
-        return true;
     }
     // Keep small inline ornaments / horizontal-rule flourishes inline with prose.
     let large_enough = sz.x >= 220.0 && sz.y >= 220.0;
@@ -864,7 +826,7 @@ fn draw_epub_column(
     reset_scroll: bool,
     blocks: &[EpubBlock],
     indices: &[usize],
-    textures: &HashMap<String, Option<egui::TextureHandle>>,
+    textures: &HashMap<String, EpubImageState>,
     col_w: f32,
     col_h: f32,
     max_img_h: f32,
@@ -952,7 +914,7 @@ fn make_paragraph_job(
 fn measure_epub_block_height(
     ui: &egui::Ui,
     block: &EpubBlock,
-    textures: &HashMap<String, Option<egui::TextureHandle>>,
+    textures: &HashMap<String, EpubImageState>,
     col_w: f32,
     max_img_h: f32,
     style: EpubTextStyle,
@@ -966,16 +928,18 @@ fn measure_epub_block_height(
             let job = make_paragraph_job(spans, *blockquote, col_w, style);
             ui.painter().layout_job(job).size().y + style.font_size * 0.65
         }
-        EpubBlock::Image { path } => {
-            if let Some(Some(tex)) = textures.get(path) {
+        EpubBlock::Image { path } => match textures.get(path) {
+            Some(EpubImageState::Ready { texture: tex, .. }) => {
                 let sz = tex.size_vec2();
                 if sz.x > 0.0 && sz.y > 0.0 {
                     let scale = (col_w / sz.x).min(max_img_h / sz.y).min(1.0);
                     return sz.y * scale + style.font_size * 0.75;
                 }
+                0.0
             }
-            0.0
-        }
+            Some(EpubImageState::Failed { .. }) => 0.0,
+            None => style.font_size * 2.5,
+        },
         EpubBlock::Rule => style.font_size * 0.8 + 1.0,
     }
 }
@@ -983,7 +947,7 @@ fn measure_epub_block_height(
 fn draw_epub_block(
     ui: &mut egui::Ui,
     block: &EpubBlock,
-    textures: &HashMap<String, Option<egui::TextureHandle>>,
+    textures: &HashMap<String, EpubImageState>,
     col_w: f32,
     max_img_h: f32,
     style: EpubTextStyle,
@@ -1007,8 +971,8 @@ fn draw_epub_block(
             }
             ui.add_space(style.font_size * 0.65);
         }
-        EpubBlock::Image { path } => {
-            if let Some(Some(tex)) = textures.get(path) {
+        EpubBlock::Image { path } => match textures.get(path) {
+            Some(EpubImageState::Ready { texture: tex, .. }) => {
                 let sz = tex.size_vec2();
                 if sz.x > 0.0 && sz.y > 0.0 {
                     let scale = (col_w / sz.x).min(max_img_h / sz.y).min(1.0);
@@ -1022,7 +986,19 @@ fn draw_epub_block(
                     ui.add_space(style.font_size * 0.75);
                 }
             }
-        }
+            Some(EpubImageState::Failed { .. }) => {}
+            None => {
+                let placeholder_h = style.font_size * 2.5;
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(col_w, placeholder_h), egui::Sense::hover());
+                draw_epub_image_status(
+                    &ui.painter_at(rect),
+                    rect,
+                    "Loading image...",
+                    style.body_color,
+                );
+            }
+        },
         EpubBlock::Rule => {
             ui.add_space(style.font_size * 0.4);
             draw_rule(ui, col_w, style.body_color);
@@ -1039,5 +1015,21 @@ fn draw_rule(ui: &mut egui::Ui, width: f32, body_color: egui::Color32) {
     ui.painter().line_segment(
         [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
         egui::Stroke::new(1.0, color),
+    );
+}
+
+fn draw_epub_image_status(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    text: &str,
+    color: egui::Color32,
+) {
+    let muted = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(15.0),
+        muted,
     );
 }
