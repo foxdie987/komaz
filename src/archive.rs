@@ -77,29 +77,27 @@ impl RawByteCache {
         index: usize,
         bytes: Arc<Vec<u8>>,
         focus: usize,
-        pinned: Option<&HashMap<usize, usize>>,
+        is_pinned: impl Fn(usize) -> bool,
     ) {
         self.total_bytes = self.total_bytes.saturating_add(bytes.len());
         if let Some(old) = self.entries.insert(index, bytes) {
             self.total_bytes = self.total_bytes.saturating_sub(old.len());
         }
-        self.evict_over_budget(index, focus, pinned);
+        self.evict_over_budget(index, focus, is_pinned);
     }
 
     fn evict_over_budget(
         &mut self,
         just_inserted: usize,
         focus: usize,
-        pinned: Option<&HashMap<usize, usize>>,
+        is_pinned: impl Fn(usize) -> bool,
     ) {
         while self.total_bytes > self.budget && self.entries.len() > 1 {
             let victim = self
                 .entries
                 .keys()
                 .copied()
-                .filter(|&k| {
-                    k != just_inserted && k != focus && pinned.is_none_or(|p| !p.contains_key(&k))
-                })
+                .filter(|&k| k != just_inserted && k != focus && !is_pinned(k))
                 .max_by_key(|&k| k.abs_diff(focus));
             let Some(victim) = victim else {
                 break;
@@ -128,14 +126,56 @@ struct SevenZParallel {
     focus: Mutex<usize>,
 }
 
+struct StreamWaiter {
+    id: u64,
+    page: usize,
+    start_error_seq: u64,
+}
+
 struct StreamState {
     closed: bool,
     started: bool,
     focus: usize,
     cache: RawByteCache,
-    waiters: HashMap<usize, usize>,
+    waiters: Vec<StreamWaiter>,
+    next_waiter_id: u64,
     full_passes: u64,
-    stream_error: Option<String>,
+    error_seq: u64,
+    last_stream_error: Option<(u64, String)>,
+    page_errors: HashMap<usize, (u64, String)>,
+}
+
+impl StreamState {
+    fn is_waiter_pending(&self, w: &StreamWaiter) -> bool {
+        if self.cache.contains(w.page) {
+            return false;
+        }
+        if self
+            .last_stream_error
+            .as_ref()
+            .is_some_and(|(seq, _)| *seq > w.start_error_seq)
+        {
+            return false;
+        }
+        if self
+            .page_errors
+            .get(&w.page)
+            .is_some_and(|(seq, _)| *seq > w.start_error_seq)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn has_pending_waiter(&self, page: usize) -> bool {
+        self.waiters
+            .iter()
+            .any(|w| w.page == page && self.is_waiter_pending(w))
+    }
+
+    fn any_pending_waiter(&self) -> bool {
+        self.waiters.iter().any(|w| self.is_waiter_pending(w))
+    }
 }
 
 struct StreamShared {
@@ -159,9 +199,12 @@ impl StreamShared {
                 started: false,
                 focus: 0,
                 cache: RawByteCache::new(RAW_CACHE_BUDGET),
-                waiters: HashMap::new(),
+                waiters: Vec::new(),
+                next_waiter_id: 0,
                 full_passes: 0,
-                stream_error: None,
+                error_seq: 0,
+                last_stream_error: None,
+                page_errors: HashMap::new(),
             }),
             cv: Condvar::new(),
         })
@@ -194,29 +237,43 @@ impl StreamShared {
         self.cv.notify_all();
     }
 
-    fn set_error(&self, message: String) {
+    fn record_page_error(&self, index: usize, message: String) {
         let mut st = self.lock();
-        st.stream_error = Some(message);
+        st.error_seq = st.error_seq.wrapping_add(1);
+        let seq = st.error_seq;
+        st.page_errors.insert(index, (seq, message));
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    fn record_stream_error(&self, message: String) {
+        let mut st = self.lock();
+        st.error_seq = st.error_seq.wrapping_add(1);
+        let seq = st.error_seq;
+        st.last_stream_error = Some((seq, message));
         drop(st);
         self.cv.notify_all();
     }
 
     fn store_page(&self, index: usize, bytes: Arc<Vec<u8>>) {
         let mut st = self.lock();
+        st.page_errors.remove(&index);
         let StreamState {
             focus,
             cache,
             waiters,
             ..
         } = &mut *st;
-        cache.insert(index, bytes, *focus, Some(waiters));
+        cache.insert(index, bytes, *focus, |k| {
+            waiters.iter().any(|w| w.page == k)
+        });
         drop(st);
         self.cv.notify_all();
     }
 
     fn wait_for_start(&self) -> bool {
         let mut st = self.lock();
-        while !st.closed && !st.started && st.waiters.is_empty() {
+        while !st.closed && !st.started && !st.any_pending_waiter() {
             st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         !st.closed
@@ -230,8 +287,7 @@ impl StreamShared {
             }
 
             // Rewind immediately if the active focus page is waited on, uncached, and already passed.
-            if st.waiters.contains_key(&st.focus)
-                && !st.cache.contains(st.focus)
+            if st.has_pending_waiter(st.focus)
                 && seen_this_pass.get(st.focus).copied().unwrap_or(false)
             {
                 return StreamAction::Stop;
@@ -239,9 +295,9 @@ impl StreamShared {
 
             let mut any_waiter_ahead = false;
             let mut any_waiter_passed = false;
-            for &w in st.waiters.keys() {
-                if !st.cache.contains(w) {
-                    if seen_this_pass.get(w).copied().unwrap_or(false) {
+            for w in &st.waiters {
+                if st.is_waiter_pending(w) {
+                    if seen_this_pass.get(w.page).copied().unwrap_or(false) {
                         any_waiter_passed = true;
                     } else {
                         any_waiter_ahead = true;
@@ -255,13 +311,17 @@ impl StreamShared {
             let lookahead_hi =
                 (st.focus + STREAM_READAHEAD_PAGES).min(self.page_count.saturating_sub(1));
             let any_lookahead_ahead = st.started
-                && (st.focus..=lookahead_hi).any(|i| !st.cache.contains(i) && !seen_this_pass[i]);
+                && (st.focus..=lookahead_hi).any(|i| {
+                    !st.cache.contains(i) && !st.page_errors.contains_key(&i) && !seen_this_pass[i]
+                });
 
             if any_waiter_ahead || any_lookahead_ahead {
                 if let Some(p) = page_idx
                     && !st.cache.contains(p)
-                    && (st.waiters.contains_key(&p)
-                        || (p >= st.focus.saturating_sub(STREAM_KEEP_BEHIND) && p <= lookahead_hi))
+                    && (st.has_pending_waiter(p)
+                        || (!st.page_errors.contains_key(&p)
+                            && p >= st.focus.saturating_sub(STREAM_KEEP_BEHIND)
+                            && p <= lookahead_hi))
                 {
                     return StreamAction::Read(p);
                 }
@@ -283,7 +343,7 @@ impl StreamShared {
             if st.closed {
                 return false;
             }
-            if st.waiters.keys().any(|&w| !st.cache.contains(w)) {
+            if st.any_pending_waiter() {
                 return true;
             }
             st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -299,7 +359,7 @@ impl StreamShared {
             return Err(format!("Page index {index} out of bounds"));
         }
 
-        let start_full_passes = {
+        let (waiter_id, start_full_passes, start_error_seq) = {
             let mut st = self.lock();
             if let Some(bytes) = st.cache.get(index) {
                 return Ok(Some(bytes));
@@ -307,35 +367,33 @@ impl StreamShared {
             if st.closed || is_cancelled() {
                 return Ok(None);
             }
-            if let Some(err) = st.stream_error.clone() {
-                return Err(err);
-            }
-            *st.waiters.entry(index).or_insert(0) += 1;
+            st.next_waiter_id = st.next_waiter_id.wrapping_add(1);
+            let id = st.next_waiter_id;
             let passes = st.full_passes;
+            let err_seq = st.error_seq;
+            st.waiters.push(StreamWaiter {
+                id,
+                page: index,
+                start_error_seq: err_seq,
+            });
             drop(st);
             self.cv.notify_all();
-            passes
+            (id, passes, err_seq)
         };
 
         struct WaiterGuard<'a> {
             shared: &'a StreamShared,
-            index: usize,
+            id: u64,
         }
         impl Drop for WaiterGuard<'_> {
             fn drop(&mut self) {
                 let mut st = self.shared.lock();
-                if let Some(count) = st.waiters.get_mut(&self.index) {
-                    if *count <= 1 {
-                        st.waiters.remove(&self.index);
-                    } else {
-                        *count -= 1;
-                    }
-                }
+                st.waiters.retain(|w| w.id != self.id);
             }
         }
         let _guard = WaiterGuard {
             shared: self,
-            index,
+            id: waiter_id,
         };
 
         let mut st = self.lock();
@@ -346,8 +404,15 @@ impl StreamShared {
             if st.closed || is_cancelled() {
                 return Ok(None);
             }
-            if let Some(err) = st.stream_error.clone() {
-                return Err(err);
+            if let Some((seq, err)) = st.page_errors.get(&index)
+                && *seq > start_error_seq
+            {
+                return Err(err.clone());
+            }
+            if let Some((seq, err)) = st.last_stream_error.as_ref()
+                && *seq > start_error_seq
+            {
+                return Err(err.clone());
             }
             if st.full_passes.wrapping_sub(start_full_passes) >= 2 {
                 return Err(format!(
@@ -430,7 +495,7 @@ impl ComicArchive {
             return Err("No supported images found in this archive.".into());
         }
 
-        entries.sort_by(|a, b| natord::compare(&a.1, &b.1));
+        entries.sort_by(|a, b| natord::compare(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
         let zip_indices = entries.into_iter().map(|(idx, _)| idx).collect();
 
         let comic_info = comic_info_idx.and_then(|idx| {
@@ -459,7 +524,7 @@ impl ComicArchive {
             .map_err(|e| format!("Failed to read 7Z/CB7 archive: {e}"))?;
 
         let mut total_image_bytes: u64 = 0;
-        let mut names = Vec::new();
+        let mut image_entries: Vec<(usize, String)> = Vec::new();
         let mut comic_info_entry: Option<(String, usize)> = None;
         let mut stream_ordinal: usize = 0;
 
@@ -478,16 +543,16 @@ impl ComicArchive {
                 comic_info_entry = Some((name.to_string(), pos));
             } else if is_supported_image(name) {
                 total_image_bytes = total_image_bytes.saturating_add(entry.size());
-                names.push(name.to_string());
+                image_entries.push((pos, name.to_string()));
             }
         }
 
-        let image_count = names.len();
+        let image_count = image_entries.len();
         if image_count == 0 {
             return Err("No supported images found in this archive.".into());
         }
 
-        names.sort_by(|a, b| natord::compare(a, b));
+        image_entries.sort_by(|a, b| natord::compare(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
 
         // Path 1: Non-solid 7z — each image is in an independent block, so workers read in parallel.
         if !parsed.is_solid && parsed.blocks.len() >= image_count {
@@ -499,6 +564,8 @@ impl ComicArchive {
                 let bytes = reader.read_file(&name).ok()?;
                 parse_comic_info(&bytes)
             });
+
+            let names = image_entries.into_iter().map(|(_, name)| name).collect();
 
             return Ok(Self {
                 backend: ArchiveBackend::SevenZParallel(Box::new(SevenZParallel {
@@ -570,17 +637,13 @@ impl ComicArchive {
             _ => None,
         };
 
-        let name_to_page: HashMap<String, usize> = names
-            .into_iter()
-            .enumerate()
-            .map(|(page_idx, name)| (name, page_idx))
-            .collect();
+        let ordinal_to_page = build_ordinal_map(stream_ordinal, &image_entries);
 
         let shared = StreamShared::new(image_count);
         let streamer_shared = Arc::clone(&shared);
         let streamer_path = path.to_path_buf();
         thread::spawn(move || {
-            run_7z_solid_streamer(streamer_path, parsed, name_to_page, streamer_shared);
+            run_7z_solid_streamer(streamer_path, parsed, ordinal_to_page, streamer_shared);
         });
 
         Ok(Self {
@@ -590,13 +653,89 @@ impl ComicArchive {
     }
 
     fn open_rar(path: &Path) -> Result<Self, String> {
+        let mut archive = unrar::Archive::new(path)
+            .open_for_processing()
+            .map_err(|e| format!("Failed to read RAR/CBR archive: {e}"))?;
+
+        // For solid RARs, only read ComicInfo.xml if it is the very first file so we never
+        // decompress solid payloads on open, then list remaining entries in metadata-only mode.
+        if archive.is_solid() {
+            let mut comic_info = None;
+            while let Some(header) = archive
+                .read_header()
+                .map_err(|e| format!("Failed to inspect RAR entry: {e}"))?
+            {
+                if !header.entry().is_file() {
+                    archive = header
+                        .skip()
+                        .map_err(|e| format!("Failed to skip RAR entry: {e}"))?;
+                    continue;
+                }
+                let is_ci = is_comic_info(&header.entry().filename.to_string_lossy());
+                if is_ci && let Ok((bytes, _)) = header.read() {
+                    comic_info = parse_comic_info(&bytes);
+                }
+                break;
+            }
+            return Self::finish_open_rar_listing(path, comic_info);
+        }
+
+        // Non-solid RAR: scan all headers and read ComicInfo.xml inline in a single pass
+        // (`header.skip()` is seek-only on non-solid archives).
+        let mut image_entries: Vec<(usize, String)> = Vec::new();
+        let mut comic_info: Option<ComicInfo> = None;
+        let mut file_ordinal: usize = 0;
+
+        while let Some(header) = archive
+            .read_header()
+            .map_err(|e| format!("Failed to inspect RAR entry: {e}"))?
+        {
+            if !header.entry().is_file() {
+                archive = header
+                    .skip()
+                    .map_err(|e| format!("Failed to skip RAR entry: {e}"))?;
+                continue;
+            }
+            let pos = file_ordinal;
+            file_ordinal += 1;
+
+            let name = header.entry().filename.to_string_lossy().into_owned();
+            if is_ignored_path(&name) {
+                archive = header
+                    .skip()
+                    .map_err(|e| format!("Failed to skip RAR entry: {e}"))?;
+                continue;
+            }
+            if comic_info.is_none() && is_comic_info(&name) {
+                match header.read() {
+                    Ok((bytes, next)) => {
+                        comic_info = parse_comic_info(&bytes);
+                        archive = next;
+                        continue;
+                    }
+                    Err(_) => {
+                        // A corrupt ComicInfo.xml should not prevent opening the archive.
+                        return Self::finish_open_rar_listing(path, comic_info);
+                    }
+                }
+            }
+            if is_supported_image(&name) {
+                image_entries.push((pos, name));
+            }
+            archive = header
+                .skip()
+                .map_err(|e| format!("Failed to skip RAR entry: {e}"))?;
+        }
+
+        Self::build_rar_stream(path, image_entries, file_ordinal, comic_info)
+    }
+
+    fn finish_open_rar_listing(path: &Path, comic_info: Option<ComicInfo>) -> Result<Self, String> {
         let listing = unrar::Archive::new(path)
             .open_for_listing()
             .map_err(|e| format!("Failed to read RAR/CBR archive: {e}"))?;
 
-        let is_solid = listing.is_solid();
-        let mut names = Vec::new();
-        let mut comic_info_entry: Option<(String, usize)> = None;
+        let mut image_entries: Vec<(usize, String)> = Vec::new();
         let mut file_ordinal: usize = 0;
 
         for header in listing {
@@ -608,61 +747,39 @@ impl ComicArchive {
             file_ordinal += 1;
 
             let name = entry.filename.to_string_lossy().into_owned();
-            if is_ignored_path(&name) {
-                continue;
-            }
-            if comic_info_entry.is_none() && is_comic_info(&name) {
-                comic_info_entry = Some((name, pos));
-            } else if is_supported_image(&name) {
-                names.push(name);
+            if !is_ignored_path(&name) && is_supported_image(&name) {
+                image_entries.push((pos, name));
             }
         }
 
-        if names.is_empty() {
+        Self::build_rar_stream(path, image_entries, file_ordinal, comic_info)
+    }
+
+    fn build_rar_stream(
+        path: &Path,
+        mut image_entries: Vec<(usize, String)>,
+        file_ordinal: usize,
+        comic_info: Option<ComicInfo>,
+    ) -> Result<Self, String> {
+        if image_entries.is_empty() {
             return Err("No supported images found in this archive.".into());
         }
 
-        // Only read ComicInfo.xml on open if the archive is non-solid or it is the first file,
-        // matching open_7z so solid .cbr files never decompress payloads just for metadata.
-        let comic_info = match comic_info_entry {
-            Some((target_name, pos)) if !is_solid || pos == 0 => {
-                Self::read_rar_comic_info(path, &target_name)
-            }
-            _ => None,
-        };
-
-        names.sort_by(|a, b| natord::compare(a, b));
-        let page_count = names.len();
-        let name_to_page: HashMap<String, usize> = names
-            .into_iter()
-            .enumerate()
-            .map(|(page_idx, name)| (name, page_idx))
-            .collect();
+        image_entries.sort_by(|a, b| natord::compare(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
+        let page_count = image_entries.len();
+        let ordinal_to_page = build_ordinal_map(file_ordinal, &image_entries);
 
         let shared = StreamShared::new(page_count);
         let streamer_shared = Arc::clone(&shared);
         let streamer_path = path.to_path_buf();
         thread::spawn(move || {
-            run_rar_streamer(streamer_path, name_to_page, streamer_shared);
+            run_rar_streamer(streamer_path, ordinal_to_page, streamer_shared);
         });
 
         Ok(Self {
             backend: ArchiveBackend::Streamed(StreamHandle { shared }),
             comic_info,
         })
-    }
-
-    fn read_rar_comic_info(path: &Path, target_name: &str) -> Option<ComicInfo> {
-        let mut archive = unrar::Archive::new(path).open_for_processing().ok()?;
-        while let Some(header) = archive.read_header().ok()? {
-            let entry = header.entry();
-            if entry.is_file() && entry.filename.to_string_lossy() == target_name {
-                let (bytes, _) = header.read().ok()?;
-                return parse_comic_info(&bytes);
-            }
-            archive = header.skip().ok()?;
-        }
-        None
     }
 
     pub fn page_count(&self) -> usize {
@@ -756,6 +873,19 @@ impl ComicArchive {
     }
 }
 
+fn build_ordinal_map(
+    total_entries: usize,
+    sorted_entries: &[(usize, String)],
+) -> Vec<Option<usize>> {
+    let mut map = vec![None; total_entries];
+    for (page_idx, (ord, _)) in sorted_entries.iter().enumerate() {
+        if let Some(slot) = map.get_mut(*ord) {
+            *slot = Some(page_idx);
+        }
+    }
+    map
+}
+
 fn read_zip_parallel(
     zip: &ZipParallel,
     index: usize,
@@ -812,7 +942,7 @@ fn read_zip_parallel(
     zip.raw_cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(index, Arc::clone(&bytes), focus, None);
+        .insert(index, Arc::clone(&bytes), focus, |_| false);
 
     Ok(Some(bytes))
 }
@@ -870,7 +1000,7 @@ fn read_7z_parallel(
     sz.raw_cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(index, Arc::clone(&bytes), focus, None);
+        .insert(index, Arc::clone(&bytes), focus, |_| false);
 
     Ok(Some(bytes))
 }
@@ -878,7 +1008,7 @@ fn read_7z_parallel(
 fn run_7z_solid_streamer(
     path: PathBuf,
     parsed: SevenZMeta,
-    name_to_page: HashMap<String, usize>,
+    ordinal_to_page: Vec<Option<usize>>,
     shared: Arc<StreamShared>,
 ) {
     if !shared.wait_for_start() {
@@ -889,24 +1019,31 @@ fn run_7z_solid_streamer(
 
     loop {
         seen_this_pass.fill(false);
+        let mut stream_ordinal: usize = 0;
 
         let file = match File::open(&path) {
             Ok(f) => f,
             Err(e) => {
-                shared.set_error(format!("Failed to reopen 7Z/CB7 archive: {e}"));
-                return;
+                shared.record_stream_error(format!("Failed to reopen 7Z/CB7 archive: {e}"));
+                if !shared.wait_for_next_pass(true) {
+                    return;
+                }
+                continue;
             }
         };
         let mut reader =
             SevenZReader::from_archive(parsed.clone(), BufReader::new(file), Password::empty());
 
         let mut stopped_early = false;
+        let mut current_read_page: Option<usize> = None;
         let res = reader.for_each_entries_with_decision(|entry, data| {
             if entry.is_directory() || !entry.has_stream() {
                 return Ok(EntryDecision::Continue);
             }
 
-            let page_idx = name_to_page.get(entry.name()).copied();
+            let ord = stream_ordinal;
+            stream_ordinal += 1;
+            let page_idx = ordinal_to_page.get(ord).copied().flatten();
             let action = shared.before_entry(page_idx, &seen_this_pass);
             if let Some(p) = page_idx {
                 seen_this_pass[p] = true;
@@ -919,9 +1056,11 @@ fn run_7z_solid_streamer(
                 }
                 StreamAction::Skip => Ok(EntryDecision::Continue),
                 StreamAction::Read(p) => {
+                    current_read_page = Some(p);
                     let cap = entry.size().min(MAX_PREALLOC_BYTES) as usize;
                     let mut buf = Vec::with_capacity(cap);
                     data.read_to_end(&mut buf)?;
+                    current_read_page = None;
                     shared.store_page(p, Arc::new(buf));
                     Ok(EntryDecision::Continue)
                 }
@@ -929,8 +1068,12 @@ fn run_7z_solid_streamer(
         });
 
         if let Err(e) = res {
-            shared.set_error(format!("Failed to decompress 7Z/CB7 archive: {e}"));
-            return;
+            stopped_early = true;
+            if let Some(p) = current_read_page {
+                shared.record_page_error(p, format!("Failed to decompress page {}: {e}", p + 1));
+            } else {
+                shared.record_stream_error(format!("Failed to decompress 7Z/CB7 archive: {e}"));
+            }
         }
 
         if !shared.wait_for_next_pass(stopped_early) {
@@ -939,11 +1082,7 @@ fn run_7z_solid_streamer(
     }
 }
 
-fn run_rar_streamer(
-    path: PathBuf,
-    name_to_page: HashMap<String, usize>,
-    shared: Arc<StreamShared>,
-) {
+fn run_rar_streamer(path: PathBuf, ordinal_to_page: Vec<Option<usize>>, shared: Arc<StreamShared>) {
     if !shared.wait_for_start() {
         return;
     }
@@ -952,12 +1091,16 @@ fn run_rar_streamer(
 
     loop {
         seen_this_pass.fill(false);
+        let mut file_ordinal: usize = 0;
 
         let mut archive = match unrar::Archive::new(&path).open_for_processing() {
             Ok(a) => a,
             Err(e) => {
-                shared.set_error(format!("Failed to reopen RAR/CBR archive: {e}"));
-                return;
+                shared.record_stream_error(format!("Failed to reopen RAR/CBR archive: {e}"));
+                if !shared.wait_for_next_pass(true) {
+                    return;
+                }
+                continue;
             }
         };
 
@@ -967,25 +1110,27 @@ fn run_rar_streamer(
                 Ok(Some(h)) => h,
                 Ok(None) => break,
                 Err(e) => {
-                    shared.set_error(format!("Failed to read RAR header: {e}"));
-                    return;
+                    shared.record_stream_error(format!("Failed to read RAR header: {e}"));
+                    stopped_early = true;
+                    break;
                 }
             };
 
-            let is_file = header.entry().is_file();
-            if !is_file {
+            if !header.entry().is_file() {
                 archive = match header.skip() {
                     Ok(next) => next,
                     Err(e) => {
-                        shared.set_error(format!("Failed to skip RAR entry: {e}"));
-                        return;
+                        shared.record_stream_error(format!("Failed to skip RAR entry: {e}"));
+                        stopped_early = true;
+                        break;
                     }
                 };
                 continue;
             }
 
-            let name = header.entry().filename.to_string_lossy();
-            let page_idx = name_to_page.get(name.as_ref()).copied();
+            let ord = file_ordinal;
+            file_ordinal += 1;
+            let page_idx = ordinal_to_page.get(ord).copied().flatten();
             let action = shared.before_entry(page_idx, &seen_this_pass);
             if let Some(p) = page_idx {
                 seen_this_pass[p] = true;
@@ -1000,8 +1145,9 @@ fn run_rar_streamer(
                     archive = match header.skip() {
                         Ok(next) => next,
                         Err(e) => {
-                            shared.set_error(format!("Failed to skip RAR entry: {e}"));
-                            return;
+                            shared.record_stream_error(format!("Failed to skip RAR entry: {e}"));
+                            stopped_early = true;
+                            break;
                         }
                     };
                 }
@@ -1009,8 +1155,12 @@ fn run_rar_streamer(
                     let (bytes, next) = match header.read() {
                         Ok(res) => res,
                         Err(e) => {
-                            shared.set_error(format!("Failed to decompress RAR entry: {e}"));
-                            return;
+                            shared.record_page_error(
+                                p,
+                                format!("Failed to decompress page {}: {e}", p + 1),
+                            );
+                            stopped_early = true;
+                            break;
                         }
                     };
                     archive = next;
@@ -1122,4 +1272,100 @@ fn is_supported_image(name: &str) -> bool {
         ext.to_ascii_lowercase().as_str(),
         "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn ordinal_map_preserves_duplicate_filenames() {
+        let mut entries = vec![
+            (0usize, "01.jpg".to_string()),
+            (2usize, "01.jpg".to_string()),
+            (3usize, "02.jpg".to_string()),
+        ];
+        entries.sort_by(|a, b| natord::compare(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let map = build_ordinal_map(4, &entries);
+        assert_eq!(map, vec![Some(0), None, Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn stream_recovers_after_page_and_stream_errors_on_retry() {
+        let shared = StreamShared::new(2);
+        let streamer_shared = Arc::clone(&shared);
+        let page0_attempts = Arc::new(AtomicUsize::new(0));
+        let page0_attempts_bg = Arc::clone(&page0_attempts);
+
+        let handle = thread::spawn(move || {
+            if !streamer_shared.wait_for_start() {
+                return;
+            }
+            let mut seen = vec![false; 2];
+            let mut stream_failed_once = false;
+            loop {
+                seen.fill(false);
+                if !stream_failed_once {
+                    stream_failed_once = true;
+                    streamer_shared.record_stream_error("transient I/O error".into());
+                    if !streamer_shared.wait_for_next_pass(true) {
+                        return;
+                    }
+                    continue;
+                }
+
+                let mut stopped_early = false;
+                for ord in 0..2 {
+                    let action = streamer_shared.before_entry(Some(ord), &seen);
+                    seen[ord] = true;
+                    match action {
+                        StreamAction::Stop => {
+                            stopped_early = true;
+                            break;
+                        }
+                        StreamAction::Skip => {}
+                        StreamAction::Read(0) => {
+                            if page0_attempts_bg.fetch_add(1, Ordering::SeqCst) == 0 {
+                                streamer_shared.record_page_error(0, "corrupt frame".into());
+                                stopped_early = true;
+                                break;
+                            }
+                            streamer_shared.store_page(0, Arc::new(vec![10, 20]));
+                        }
+                        StreamAction::Read(1) => {
+                            streamer_shared.store_page(1, Arc::new(vec![30, 40]));
+                        }
+                        StreamAction::Read(_) => {}
+                    }
+                }
+
+                if !streamer_shared.wait_for_next_pass(stopped_early) {
+                    return;
+                }
+            }
+        });
+
+        let never_cancel = || false;
+
+        // First attempt hits transient stream error.
+        let err1 = shared.read_page(0, &never_cancel).unwrap_err();
+        assert!(err1.contains("transient"));
+
+        // Retry hits per-page error on page 0.
+        let err2 = shared.read_page(0, &never_cancel).unwrap_err();
+        assert!(err2.contains("corrupt"));
+
+        // Page 1 still succeeds without being poisoned by page 0's error.
+        let p1 = shared.read_page(1, &never_cancel).unwrap().unwrap();
+        assert_eq!(&*p1, &[30, 40]);
+
+        // Second retry on page 0 succeeds cleanly.
+        let p0 = shared.read_page(0, &never_cancel).unwrap().unwrap();
+        assert_eq!(&*p0, &[10, 20]);
+
+        shared.close();
+        handle.join().unwrap();
+    }
 }
