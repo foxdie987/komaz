@@ -181,7 +181,7 @@ impl CbzApp {
                     })
                     .clicked()
                 {
-                    self.toggle_settings();
+                    self.toggle_settings(ctx);
                 }
 
                 if ui
@@ -194,7 +194,7 @@ impl CbzApp {
                     })
                     .clicked()
                 {
-                    self.toggle_about();
+                    self.toggle_about(ctx);
                 }
             });
         });
@@ -270,6 +270,12 @@ impl CbzApp {
             let resp = ui.add(slider);
             if resp.changed() {
                 self.go_to_page(page_display - 1);
+            }
+            // Surrender keyboard focus after pointer scrubbing so arrows (incl. RTL) and Space work immediately.
+            if (resp.drag_stopped() || resp.clicked())
+                && let Some(id) = ui.ctx().memory(|m| m.focused())
+            {
+                ui.ctx().memory_mut(|m| m.surrender_focus(id));
             }
 
             let page_label = if self.is_epub_mode() {

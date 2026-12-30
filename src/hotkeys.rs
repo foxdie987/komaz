@@ -96,18 +96,22 @@ pub const KEYBINDS: &[Keybind] = &[
     },
 ];
 
+fn modifiers_match(modifiers: egui::Modifiers, ctrl: bool) -> bool {
+    !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd && modifiers.ctrl == ctrl
+}
+
 /// Polls all triggered actions for the current frame, including RTL-aware arrow keys.
 pub fn poll_actions(ctx: &egui::Context, rtl_mode: bool) -> Vec<Action> {
     let has_widget_focus = ctx.memory(|m| m.focused().is_some());
 
     ctx.input(|i| {
         let mut actions = Vec::new();
-        if i.modifiers.alt {
+        if i.modifiers.alt || i.modifiers.shift || i.modifiers.mac_cmd {
             return actions;
         }
 
         // Arrow keys flip direction in Manga RTL mode (yield to focused widgets like sliders).
-        if !i.modifiers.ctrl && !has_widget_focus {
+        if modifiers_match(i.modifiers, false) && !has_widget_focus {
             if i.key_pressed(egui::Key::ArrowRight) {
                 actions.push(if rtl_mode {
                     Action::PrevPage
@@ -137,7 +141,7 @@ pub fn poll_actions(ctx: &egui::Context, rtl_mode: bool) -> Vec<Action> {
                 i.key_pressed(k)
             });
 
-            if i.modifiers.ctrl == kb.ctrl && pressed && !actions.contains(&kb.action) {
+            if modifiers_match(i.modifiers, kb.ctrl) && pressed && !actions.contains(&kb.action) {
                 actions.push(kb.action);
             }
         }
@@ -204,5 +208,53 @@ fn format_key(key: egui::Key, ctrl: bool) -> String {
         format!("Ctrl+{name}")
     } else {
         name.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifiers_filter_shift_alt_and_mac_cmd() {
+        let none = egui::Modifiers::default();
+        assert!(modifiers_match(none, false));
+        assert!(!modifiers_match(none, true));
+
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert!(!modifiers_match(ctrl, false));
+        assert!(modifiers_match(ctrl, true));
+
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(!modifiers_match(shift, false));
+        assert!(!modifiers_match(shift, true));
+
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(!modifiers_match(ctrl_shift, false));
+        assert!(!modifiers_match(ctrl_shift, true));
+
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert!(!modifiers_match(alt, false));
+        assert!(!modifiers_match(alt, true));
+
+        let mac_cmd = egui::Modifiers {
+            mac_cmd: true,
+            ..Default::default()
+        };
+        assert!(!modifiers_match(mac_cmd, false));
+        assert!(!modifiers_match(mac_cmd, true));
     }
 }

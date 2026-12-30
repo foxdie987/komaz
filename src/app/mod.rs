@@ -327,23 +327,29 @@ impl CbzApp {
         }
     }
 
-    pub(super) fn toggle_settings(&mut self) {
+    pub(super) fn toggle_settings(&mut self, ctx: &egui::Context) {
         let was_settings = self.show_settings;
         self.show_settings = !self.show_settings;
         if self.show_settings {
             self.show_about = false;
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
         } else if was_settings {
             self.save_state();
         }
     }
 
-    pub(super) fn toggle_about(&mut self) {
+    pub(super) fn toggle_about(&mut self, ctx: &egui::Context) {
         let was_settings = self.show_settings;
         self.show_about = !self.show_about;
         if self.show_about {
             self.show_settings = false;
             if was_settings {
                 self.save_state();
+            }
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
             }
         }
     }
@@ -1119,7 +1125,7 @@ impl CbzApp {
         );
     }
 
-    fn handle_input(&mut self, ctx: &egui::Context) {
+    fn handle_input(&mut self, ctx: &egui::Context) -> bool {
         // Drag-and-drop a supported comic or book anywhere onto the window.
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if let Some(path) = dropped
@@ -1132,18 +1138,24 @@ impl CbzApp {
 
         let actions = hotkeys::poll_actions(ctx, !self.is_epub_mode() && self.rtl_mode);
 
-        // If Settings or About is open, let Esc close them and pause page hotkeys.
+        // If Settings or About is open, let Esc unfocus active widgets (e.g. slider text
+        // edits) before closing the dialog, and pause page hotkeys.
         if self.show_about || self.show_settings {
+            let mut defer_escape_unfocus = false;
             if actions.contains(&Action::Escape) {
-                self.close_dialogs();
+                if ctx.memory(|m| m.focused().is_some()) {
+                    defer_escape_unfocus = true;
+                } else {
+                    self.close_dialogs();
+                }
             }
             if actions.contains(&Action::ToggleAbout) {
-                self.toggle_about();
+                self.toggle_about(ctx);
             }
             if actions.contains(&Action::ToggleSettings) {
-                self.toggle_settings();
+                self.toggle_settings(ctx);
             }
-            return;
+            return defer_escape_unfocus;
         }
 
         for action in actions {
@@ -1171,8 +1183,8 @@ impl CbzApp {
                 Action::ToggleRtl => {}
                 Action::ToggleHud => self.show_hud = !self.show_hud,
                 Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
-                Action::ToggleSettings => self.toggle_settings(),
-                Action::ToggleAbout => self.toggle_about(),
+                Action::ToggleSettings => self.toggle_settings(ctx),
+                Action::ToggleAbout => self.toggle_about(ctx),
                 Action::Escape => {
                     if self.show_toc {
                         self.show_toc = false;
@@ -1197,6 +1209,8 @@ impl CbzApp {
                 self.apply_zoom(zoom_delta);
             }
         }
+
+        false
     }
 
     pub(super) fn save_state(&self) {
@@ -1244,7 +1258,7 @@ impl eframe::App for CbzApp {
         if !self.cjk_fonts_loaded && self.status_msg.as_deref().is_some_and(fonts::has_cjk_chars) {
             fonts::ensure_cjk_fallback_font(&ctx, &mut self.cjk_fonts_loaded);
         }
-        self.handle_input(&ctx);
+        let defer_escape_unfocus = self.handle_input(&ctx);
         self.upload_pending_textures(&ctx);
         self.upload_pending_epub_textures(&ctx);
 
@@ -1284,6 +1298,14 @@ impl eframe::App for CbzApp {
 
         self.draw_settings_window(&ctx);
         self.draw_about_window(&ctx);
+
+        if defer_escape_unfocus
+            && (self.show_about || self.show_settings)
+            && let Some(id) = ctx.memory(|m| m.focused())
+        {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+            ctx.request_repaint();
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -1,8 +1,11 @@
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReaderTheme {
     Dark,
     Sepia,
@@ -48,13 +51,13 @@ impl ReaderTheme {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EpubColumns {
     Single,
     Double,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EpubFont {
     Sans,
     Serif,
@@ -76,19 +79,19 @@ impl EpubColumns {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PanMode {
     CtrlDrag,
     Drag,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PageNavMode {
     ClickZones,
     ArrowButtons,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResumeMode {
     Prompt,
     Auto,
@@ -151,43 +154,14 @@ impl AppState {
 
     /// Loads state from disk, cleaning up `last_file` if resume is disabled or the file is missing.
     pub fn load() -> Self {
-        let path = Self::path();
-        let Ok(raw) = fs::read_to_string(&path) else {
+        Self::load_from_path(&Self::path())
+    }
+
+    fn load_from_path(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        let mut state: Self = serde_json::from_str(&raw).unwrap_or_default();
-        let defaults = AppSettings::default();
-        let sanitize = |val: f32, min: f32, max: f32, fallback: f32| {
-            if val.is_finite() {
-                val.clamp(min, max)
-            } else {
-                fallback
-            }
-        };
-        state.settings.zoom_sensitivity = sanitize(
-            state.settings.zoom_sensitivity,
-            0.25,
-            3.0,
-            defaults.zoom_sensitivity,
-        );
-        state.settings.epub_font_size = sanitize(
-            state.settings.epub_font_size,
-            12.0,
-            36.0,
-            defaults.epub_font_size,
-        );
-        state.settings.epub_line_height = sanitize(
-            state.settings.epub_line_height,
-            1.2,
-            2.2,
-            defaults.epub_line_height,
-        );
-        state.settings.epub_max_width = sanitize(
-            state.settings.epub_max_width,
-            800.0,
-            1500.0,
-            defaults.epub_max_width,
-        );
+        let mut state = Self::from_json(&raw);
         if state.settings.resume_mode == ResumeMode::Off {
             if state.last_file.is_some()
                 || state.last_page != 0
@@ -198,7 +172,7 @@ impl AppState {
                 state.last_page = 0;
                 state.last_epub_block = 0;
                 state.last_epub_label = None;
-                state.save();
+                state.save_to_path(path);
             }
         } else if let Some(ref file) = state.last_file
             && !file.is_file()
@@ -207,19 +181,225 @@ impl AppState {
             state.last_page = 0;
             state.last_epub_block = 0;
             state.last_epub_label = None;
-            state.save();
+            state.save_to_path(path);
         }
         state
     }
 
-    /// Writes `komaz_state.json`, creating the `config/` directory if needed.
+    fn from_json(raw: &str) -> Self {
+        let mut state = serde_json::from_str::<Self>(raw).unwrap_or_else(|_| {
+            serde_json::from_str::<Value>(raw)
+                .map(|v| parse_state_from_value(&v))
+                .unwrap_or_default()
+        });
+        state.sanitize();
+        state
+    }
+
+    fn sanitize(&mut self) {
+        let defaults = AppSettings::default();
+        let sanitize = |val: f32, min: f32, max: f32, fallback: f32| {
+            if val.is_finite() {
+                val.clamp(min, max)
+            } else {
+                fallback
+            }
+        };
+        self.settings.zoom_sensitivity = sanitize(
+            self.settings.zoom_sensitivity,
+            0.25,
+            3.0,
+            defaults.zoom_sensitivity,
+        );
+        self.settings.epub_font_size = sanitize(
+            self.settings.epub_font_size,
+            12.0,
+            36.0,
+            defaults.epub_font_size,
+        );
+        self.settings.epub_line_height = sanitize(
+            self.settings.epub_line_height,
+            1.2,
+            2.2,
+            defaults.epub_line_height,
+        );
+        self.settings.epub_max_width = sanitize(
+            self.settings.epub_max_width,
+            800.0,
+            1500.0,
+            defaults.epub_max_width,
+        );
+    }
+
+    /// Atomically writes `komaz_state.json`, creating the `config/` directory if needed.
     pub fn save(&self) {
-        let path = Self::path();
-        if let Some(parent) = path.parent() {
+        self.save_to_path(&Self::path());
+    }
+
+    fn save_to_path(&self, path: &Path) {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(&path, json);
+        let Ok(json) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("komaz_state.json");
+        let tmp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
+
+        let write_ok = fs::File::create(&tmp)
+            .and_then(|mut file| {
+                file.write_all(json.as_bytes())?;
+                file.sync_all()
+            })
+            .is_ok();
+
+        if !write_ok {
+            let _ = fs::remove_file(&tmp);
+            return;
         }
+
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn parse_field<T: DeserializeOwned>(obj: &Map<String, Value>, key: &str, default: T) -> T {
+    obj.get(key)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or(default)
+}
+
+fn parse_settings_from_object(obj: &Map<String, Value>) -> AppSettings {
+    let AppSettings {
+        zoom_sensitivity,
+        pan_mode,
+        page_nav_mode,
+        always_show_slider,
+        resume_mode,
+        epub_theme,
+        epub_font,
+        epub_columns,
+        epub_font_size,
+        epub_line_height,
+        epub_max_width,
+    } = AppSettings::default();
+
+    AppSettings {
+        zoom_sensitivity: parse_field(obj, "zoom_sensitivity", zoom_sensitivity),
+        pan_mode: parse_field(obj, "pan_mode", pan_mode),
+        page_nav_mode: parse_field(obj, "page_nav_mode", page_nav_mode),
+        always_show_slider: parse_field(obj, "always_show_slider", always_show_slider),
+        resume_mode: parse_field(obj, "resume_mode", resume_mode),
+        epub_theme: parse_field(obj, "epub_theme", epub_theme),
+        epub_font: parse_field(obj, "epub_font", epub_font),
+        epub_columns: parse_field(obj, "epub_columns", epub_columns),
+        epub_font_size: parse_field(obj, "epub_font_size", epub_font_size),
+        epub_line_height: parse_field(obj, "epub_line_height", epub_line_height),
+        epub_max_width: parse_field(obj, "epub_max_width", epub_max_width),
+    }
+}
+
+fn parse_state_from_value(value: &Value) -> AppState {
+    let Some(obj) = value.as_object() else {
+        return AppState::default();
+    };
+
+    let AppState {
+        settings: default_settings,
+        last_file,
+        last_page,
+        last_epub_block,
+        last_epub_label,
+    } = AppState::default();
+
+    let settings = obj
+        .get("settings")
+        .and_then(Value::as_object)
+        .map(parse_settings_from_object)
+        .unwrap_or(default_settings);
+
+    AppState {
+        settings,
+        last_file: parse_field(obj, "last_file", last_file),
+        last_page: parse_field(obj, "last_page", last_page),
+        last_epub_block: parse_field(obj, "last_epub_block", last_epub_block),
+        last_epub_label: parse_field(obj, "last_epub_label", last_epub_label),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_enum_and_field_types_preserve_other_settings() {
+        let raw = r#"{
+            "settings": {
+                "zoom_sensitivity": "not_a_number",
+                "pan_mode": "Drag",
+                "always_show_slider": true,
+                "epub_theme": "Solarized",
+                "epub_font": "Serif",
+                "epub_font_size": 99.0
+            },
+            "last_page": 42,
+            "last_epub_block": -1,
+            "last_epub_label": "Ch. 3"
+        }"#;
+
+        let state = AppState::from_json(raw);
+        let defaults = AppSettings::default();
+        assert_eq!(state.settings.zoom_sensitivity, defaults.zoom_sensitivity);
+        assert_eq!(state.settings.pan_mode, PanMode::Drag);
+        assert!(state.settings.always_show_slider);
+        assert_eq!(state.settings.epub_theme, defaults.epub_theme);
+        assert_eq!(state.settings.epub_font, EpubFont::Serif);
+        assert_eq!(state.settings.epub_font_size, 36.0);
+        assert_eq!(state.last_page, 42);
+        assert_eq!(state.last_epub_block, 0);
+        assert_eq!(state.last_epub_label.as_deref(), Some("Ch. 3"));
+    }
+
+    #[test]
+    fn invalid_json_falls_back_to_default() {
+        let state = AppState::from_json("{ truncated");
+        assert_eq!(state.settings.epub_theme, AppSettings::default().epub_theme);
+        assert_eq!(state.last_page, 0);
+    }
+
+    #[test]
+    fn atomic_save_overwrites_cleanly_without_leaving_tmp() {
+        let dir = std::env::temp_dir().join(format!("komaz_state_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("komaz_state.json");
+
+        let mut first = AppState::default();
+        first.settings.epub_theme = ReaderTheme::Sepia;
+        first.save_to_path(&path);
+
+        let mut second = AppState::default();
+        second.settings.epub_theme = ReaderTheme::Light;
+        second.settings.epub_font = EpubFont::Serif;
+        second.save_to_path(&path);
+
+        let loaded = AppState::load_from_path(&path);
+        assert_eq!(loaded.settings.epub_theme, ReaderTheme::Light);
+        assert_eq!(loaded.settings.epub_font, EpubFont::Serif);
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .expect("test dir should exist")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(entries, vec!["komaz_state.json"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
