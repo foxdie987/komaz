@@ -34,12 +34,12 @@ const MIN_TARGET_H: u32 = 256;
 const ZOOM_SETTLE: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SpreadMode {
+enum SpreadMode {
     Single,
     Double,
 }
 
-pub(super) enum EpubImageState {
+enum EpubImageState {
     Ready {
         texture: egui::TextureHandle,
         vram_bytes: usize,
@@ -73,24 +73,24 @@ impl EpubImageState {
 }
 
 #[derive(Clone)]
-pub(super) struct ResumeTarget {
-    pub path: PathBuf,
-    pub page: usize,
-    pub epub_block: usize,
-    pub epub_label: Option<String>,
+struct ResumeTarget {
+    path: PathBuf,
+    page: usize,
+    epub_block: usize,
+    epub_label: Option<String>,
 }
 
-pub(super) struct ComicViewState {
-    pub path: PathBuf,
-    pub total_pages: usize,
-    pub current_page: usize,
-    pub zoom: f32,
-    pub pan: egui::Vec2,
-    pub zoom_dirty_since: Option<Instant>,
-    pub nav_times: VecDeque<Instant>,
-    pub textures: PageCache,
-    pub pending_uploads: HashMap<usize, PendingUpload>,
-    pub page_errors: HashMap<usize, String>,
+struct ComicViewState {
+    path: PathBuf,
+    total_pages: usize,
+    current_page: usize,
+    zoom: f32,
+    pan: egui::Vec2,
+    zoom_dirty_since: Option<Instant>,
+    nav_times: VecDeque<Instant>,
+    textures: PageCache,
+    pending_uploads: HashMap<usize, PendingUpload>,
+    page_errors: HashMap<usize, String>,
 }
 
 impl ComicViewState {
@@ -180,26 +180,26 @@ impl ComicViewState {
     }
 }
 
-pub(super) struct EpubViewState {
-    pub path: PathBuf,
-    pub book: Arc<EpubBook>,
-    pub current_chapter: usize,
-    pub textures: HashMap<String, EpubImageState>,
-    pub textures_bytes: usize,
-    pub textures_rev: u64,
-    pub lru_tick: u64,
-    pub pending_uploads: HashMap<String, egui::ColorImage>,
-    pub show_toc: bool,
-    pub toc_scroll_to_current: bool,
-    pub scroll_to_top: bool,
-    pub spread: usize,
-    pub current_block: usize,
-    pub pending_block: Option<usize>,
-    pub pending_scroll_y: Option<f32>,
-    pub jump_to_last_spread: bool,
-    pub narrow_fallback: bool,
-    pub pending_spread_delta: isize,
-    pub layout_cache: Option<EpubPageLayout>,
+struct EpubViewState {
+    path: PathBuf,
+    book: Arc<EpubBook>,
+    current_chapter: usize,
+    textures: HashMap<String, EpubImageState>,
+    textures_bytes: usize,
+    textures_rev: u64,
+    lru_tick: u64,
+    pending_uploads: HashMap<String, egui::ColorImage>,
+    show_toc: bool,
+    toc_scroll_to_current: bool,
+    scroll_to_top: bool,
+    spread: usize,
+    current_block: usize,
+    pending_block: Option<usize>,
+    pending_scroll_y: Option<f32>,
+    jump_to_last_spread: bool,
+    narrow_fallback: bool,
+    pending_spread_delta: isize,
+    layout_cache: Option<EpubPageLayout>,
 }
 
 impl EpubViewState {
@@ -390,18 +390,18 @@ impl EpubViewState {
     }
 }
 
-pub(super) enum ActiveDocument {
+enum ActiveDocument {
     Empty,
     Comic(Box<ComicViewState>),
     Epub(Box<EpubViewState>),
 }
 
 impl ActiveDocument {
-    pub(super) fn is_epub(&self) -> bool {
+    fn is_epub(&self) -> bool {
         matches!(self, Self::Epub(_))
     }
 
-    pub(super) fn total_items(&self) -> usize {
+    fn total_items(&self) -> usize {
         match self {
             Self::Empty => 0,
             Self::Comic(c) => c.total_pages,

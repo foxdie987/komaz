@@ -66,11 +66,6 @@ impl PageCache {
         self.entries.get(&index)
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.total_bytes = 0;
-    }
-
     pub fn insert(&mut self, index: usize, page: CachedPage, focus: usize, protected: &[usize]) {
         self.total_bytes = self.total_bytes.saturating_add(page.vram_bytes);
         if let Some(old) = self.entries.insert(index, page) {

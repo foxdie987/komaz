@@ -6,7 +6,7 @@ use super::{
 };
 use sevenz_rust2::{Archive as SevenZMeta, ArchiveReader as SevenZReader, EntryDecision, Password};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;

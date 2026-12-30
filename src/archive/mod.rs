@@ -15,9 +15,9 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-pub(super) const MAX_PREALLOC_BYTES: u64 = 64 * 1024 * 1024;
-pub(super) const RAW_CACHE_BUDGET: usize = 256 * 1024 * 1024;
-pub(super) const MAX_READER_POOL: usize = 8;
+const MAX_PREALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const RAW_CACHE_BUDGET: usize = 256 * 1024 * 1024;
+const MAX_READER_POOL: usize = 8;
 
 enum ArchiveFormat {
     Zip,
@@ -27,14 +27,14 @@ enum ArchiveFormat {
 }
 
 /// Bounded compressed-byte cache that evicts pages furthest from `focus`.
-pub(super) struct RawByteCache {
+struct RawByteCache {
     entries: HashMap<usize, Arc<Vec<u8>>>,
     total_bytes: usize,
     budget: usize,
 }
 
 impl RawByteCache {
-    pub(super) fn new(budget: usize) -> Self {
+    fn new(budget: usize) -> Self {
         Self {
             entries: HashMap::new(),
             total_bytes: 0,
@@ -42,15 +42,15 @@ impl RawByteCache {
         }
     }
 
-    pub(super) fn get(&self, index: usize) -> Option<Arc<Vec<u8>>> {
+    fn get(&self, index: usize) -> Option<Arc<Vec<u8>>> {
         self.entries.get(&index).cloned()
     }
 
-    pub(super) fn contains(&self, index: usize) -> bool {
+    fn contains(&self, index: usize) -> bool {
         self.entries.contains_key(&index)
     }
 
-    pub(super) fn insert(
+    fn insert(
         &mut self,
         index: usize,
         bytes: Arc<Vec<u8>>,
@@ -87,7 +87,7 @@ impl RawByteCache {
     }
 }
 
-pub(super) enum ArchiveBackend {
+enum ArchiveBackend {
     ZipParallel(Box<zip::ZipParallel>),
     SevenZParallel(Box<sevenz::SevenZParallel>),
     SevenZCached { pages: Vec<Arc<Vec<u8>>> },
@@ -96,8 +96,8 @@ pub(super) enum ArchiveBackend {
 }
 
 pub struct ComicArchive {
-    pub(super) backend: ArchiveBackend,
-    pub(super) comic_info: Option<ComicInfo>,
+    backend: ArchiveBackend,
+    comic_info: Option<ComicInfo>,
 }
 
 impl ComicArchive {
@@ -212,7 +212,7 @@ impl ComicArchive {
     }
 }
 
-pub(super) fn build_ordinal_map(
+fn build_ordinal_map(
     total_entries: usize,
     sorted_entries: &[(usize, String)],
 ) -> Vec<Option<usize>> {
@@ -258,11 +258,11 @@ fn detect_format(path: &Path) -> Result<ArchiveFormat, String> {
     }
 }
 
-pub(super) fn is_ignored_path(name: &str) -> bool {
+fn is_ignored_path(name: &str) -> bool {
     name.starts_with("__MACOSX/") || name.starts_with("__MACOSX\\")
 }
 
-pub(super) fn is_supported_image(name: &str) -> bool {
+fn is_supported_image(name: &str) -> bool {
     let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) else {
         return false;
     };
