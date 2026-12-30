@@ -1318,6 +1318,9 @@ impl CbzApp {
                                 .map(str::to_string)
                         });
                     if let Some(title) = header {
+                        if !self.cjk_fonts_loaded && fonts::has_cjk_chars(&title) {
+                            fonts::ensure_cjk_fallback_font(ctx, &mut self.cjk_fonts_loaded);
+                        }
                         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
                             "{title} — Komaz"
                         )));
@@ -1410,7 +1413,11 @@ impl CbzApp {
                     }
                 }
                 WorkerEvent::EpubOpened { path, book, .. } => {
-                    fonts::ensure_cjk_fallback_font(ctx, &mut self.cjk_fonts_loaded);
+                    if !self.cjk_fonts_loaded
+                        && (book.has_cjk || fonts::has_cjk_chars(&path.to_string_lossy()))
+                    {
+                        fonts::ensure_cjk_fallback_font(ctx, &mut self.cjk_fonts_loaded);
+                    }
                     let header = book.header_label().or_else(|| {
                         path.file_name()
                             .and_then(|n| n.to_str())

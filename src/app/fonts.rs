@@ -31,17 +31,7 @@ pub(super) fn ensure_cjk_fallback_font(ctx: &egui::Context, loaded: &mut bool) {
 }
 
 pub(super) fn has_cjk_chars(text: &str) -> bool {
-    text.chars().any(|ch| {
-        matches!(
-            ch as u32,
-            0x3000..=0x30FF   // CJK punctuation, Hiragana, Katakana
-                | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
-                | 0x4E00..=0x9FFF // CJK Unified Ideographs
-                | 0xAC00..=0xD7AF // Hangul Syllables
-                | 0xF900..=0xFAFF // CJK Compatibility Ideographs
-                | 0xFF00..=0xFFEF // Halfwidth & Fullwidth Forms
-        )
-    })
+    crate::epub::contains_cjk(text)
 }
 
 #[cfg(target_os = "windows")]

@@ -51,6 +51,35 @@ pub struct EpubBook {
     pub author: Option<String>,
     pub chapters: Vec<EpubChapter>,
     pub chapter_count: usize,
+    pub has_cjk: bool,
+}
+
+pub fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x3000..=0x30FF   // CJK punctuation, Hiragana, Katakana
+                | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+                | 0x4E00..=0x9FFF // CJK Unified Ideographs
+                | 0xAC00..=0xD7AF // Hangul Syllables
+                | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+                | 0xFF00..=0xFFEF // Halfwidth & Fullwidth Forms
+        )
+    })
+}
+
+fn book_contains_cjk(title: Option<&str>, author: Option<&str>, chapters: &[EpubChapter]) -> bool {
+    if title.is_some_and(contains_cjk) || author.is_some_and(contains_cjk) {
+        return true;
+    }
+    chapters.iter().any(|ch| {
+        contains_cjk(&ch.title)
+            || ch.blocks.iter().any(|block| match block {
+                EpubBlock::Heading { text, .. } => contains_cjk(text),
+                EpubBlock::Paragraph { spans, .. } => spans.iter().any(|s| contains_cjk(&s.text)),
+                EpubBlock::Image { .. } | EpubBlock::Rule => false,
+            })
+    })
 }
 
 pub fn is_epub(path: &Path) -> bool {
@@ -119,6 +148,7 @@ impl EpubBook {
 
         let chapter_count =
             chapters::assign_chapter_numbers(&mut chapters, opf.publisher.as_deref());
+        let has_cjk = book_contains_cjk(opf.title.as_deref(), opf.author.as_deref(), &chapters);
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -128,6 +158,7 @@ impl EpubBook {
             author: opf.author,
             chapters,
             chapter_count,
+            has_cjk,
         })
     }
 
@@ -363,4 +394,41 @@ fn decode_entity(name: &str) -> Option<String> {
         _ => return None,
     };
     Some(resolved.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn book_cjk_detection_scans_metadata_and_blocks() {
+        let english = vec![EpubChapter {
+            title: "Chapter 1".into(),
+            blocks: vec![EpubBlock::Paragraph {
+                spans: vec![TextSpan {
+                    text: "Hello world!".into(),
+                    bold: false,
+                    italic: false,
+                }],
+                blockquote: false,
+            }],
+            chapter_number: Some(1),
+        }];
+        assert!(!book_contains_cjk(Some("Novel"), Some("Author"), &english));
+        assert!(book_contains_cjk(Some("物語"), None, &english));
+
+        let mixed = vec![EpubChapter {
+            title: "Chapter 1".into(),
+            blocks: vec![EpubBlock::Paragraph {
+                spans: vec![TextSpan {
+                    text: "Tokyo (東京)".into(),
+                    bold: false,
+                    italic: false,
+                }],
+                blockquote: false,
+            }],
+            chapter_number: Some(1),
+        }];
+        assert!(book_contains_cjk(Some("Novel"), None, &mixed));
+    }
 }
