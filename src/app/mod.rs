@@ -3,6 +3,7 @@ mod dialogs;
 mod epub_view;
 mod fonts;
 mod hud;
+mod vertical_view;
 
 use crate::cache::{
     CachedPage, PageCache, PendingUpload, REDECODE_TOLERANCE_PX, VRAM_CACHE_MAX_BYTES,
@@ -18,6 +19,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use vertical_view::{VerticalAnchor, VerticalSnapshot};
 
 /// Prefetch window around `current_page` (aligned with `archive/stream.rs` lookahead).
 const PREFETCH_BEHIND: usize = 4;
@@ -32,11 +34,16 @@ const EPUB_PREFETCH_PREV_IMAGES: usize = 2;
 
 const MIN_TARGET_H: u32 = 256;
 const ZOOM_SETTLE: Duration = Duration::from_millis(150);
+const STATE_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+const DEFAULT_VERTICAL_WIDTH_PCT: f32 = 80.0;
+const DEFAULT_VERTICAL_PAGE_GAP: f32 = 0.0;
+const VERTICAL_SCROLL_STEP_FRAC: f32 = 0.85;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpreadMode {
     Single,
     Double,
+    Vertical,
 }
 
 enum EpubImageState {
@@ -91,10 +98,33 @@ struct ComicViewState {
     textures: PageCache,
     pending_uploads: HashMap<usize, PendingUpload>,
     page_errors: HashMap<usize, String>,
+    page_dims: Vec<Option<[u32; 2]>>,
+    page_dims_rev: u64,
+    vertical_visible_range: (usize, usize),
+    vertical_scroll_y: f32,
+    vertical_last_col_w: f32,
+    vertical_last_dims_rev: u64,
+    vertical_last_viewport_h: f32,
+    vertical_last_max_scroll: f32,
+    vertical_last_anchor: Option<VerticalSnapshot>,
+    vertical_pending_anchor: Option<VerticalAnchor>,
+    vertical_pending_scroll_y: Option<f32>,
 }
 
 impl ComicViewState {
-    fn new(path: PathBuf, total_pages: usize, start_page: usize, spread_mode: SpreadMode) -> Self {
+    fn new(
+        path: PathBuf,
+        total_pages: usize,
+        start_page: usize,
+        spread_mode: SpreadMode,
+        known_dims: Option<Vec<[u32; 2]>>,
+    ) -> Self {
+        let mut page_dims = vec![None; total_pages];
+        if let Some(dims) = known_dims {
+            for (slot, d) in page_dims.iter_mut().zip(dims) {
+                *slot = Some(d);
+            }
+        }
         let mut state = Self {
             path,
             total_pages,
@@ -106,20 +136,56 @@ impl ComicViewState {
             textures: PageCache::new(VRAM_CACHE_MAX_PAGES, VRAM_CACHE_MAX_BYTES),
             pending_uploads: HashMap::new(),
             page_errors: HashMap::new(),
+            page_dims,
+            page_dims_rev: 0,
+            vertical_visible_range: (0, 0),
+            vertical_scroll_y: 0.0,
+            vertical_last_col_w: 0.0,
+            vertical_last_dims_rev: 0,
+            vertical_last_viewport_h: 0.0,
+            vertical_last_max_scroll: 0.0,
+            vertical_last_anchor: None,
+            vertical_pending_anchor: None,
+            vertical_pending_scroll_y: None,
         };
-        state.current_page = state.normalize_page(start_page, spread_mode);
+        let normalized = state.normalize_page(start_page, spread_mode);
+        state.current_page = normalized;
+        state.vertical_visible_range = (normalized, normalized);
+        if spread_mode == SpreadMode::Vertical && total_pages > 0 {
+            state.vertical_pending_anchor = Some(VerticalAnchor::PageTop(normalized));
+        }
         state
     }
 
-    pub(super) fn visible_pages(&self, spread_mode: SpreadMode) -> Vec<usize> {
+    fn record_page_dims(&mut self, index: usize, dims: [u32; 2]) {
+        if let Some(slot) = self.page_dims.get_mut(index)
+            && *slot != Some(dims)
+        {
+            *slot = Some(dims);
+            self.page_dims_rev = self.page_dims_rev.wrapping_add(1);
+        }
+    }
+
+    fn visible_pages(&self, spread_mode: SpreadMode) -> Vec<usize> {
         if self.total_pages == 0 {
             return Vec::new();
         }
-        let mut pages = vec![self.current_page];
-        if spread_mode == SpreadMode::Double && self.current_page + 1 < self.total_pages {
-            pages.push(self.current_page + 1);
+        match spread_mode {
+            SpreadMode::Single => vec![self.current_page],
+            SpreadMode::Double => {
+                let mut pages = vec![self.current_page];
+                if self.current_page + 1 < self.total_pages {
+                    pages.push(self.current_page + 1);
+                }
+                pages
+            }
+            SpreadMode::Vertical => {
+                let last = self.total_pages - 1;
+                let start = self.vertical_visible_range.0.min(last);
+                let end = self.vertical_visible_range.1.min(last).max(start);
+                (start..=end).collect()
+            }
         }
-        pages
     }
 
     fn normalize_page(&self, page: usize, spread_mode: SpreadMode) -> usize {
@@ -128,14 +194,14 @@ impl ComicViewState {
         }
         let clamped = page.min(self.total_pages - 1);
         match spread_mode {
-            SpreadMode::Single => clamped,
+            SpreadMode::Single | SpreadMode::Vertical => clamped,
             SpreadMode::Double => (clamped / 2) * 2,
         }
     }
 
     fn step_size(spread_mode: SpreadMode) -> usize {
         match spread_mode {
-            SpreadMode::Single => 1,
+            SpreadMode::Single | SpreadMode::Vertical => 1,
             SpreadMode::Double => 2,
         }
     }
@@ -160,18 +226,39 @@ impl ComicViewState {
         (PREFETCH_AHEAD_BASE + self.nav_times.len() * 2).min(PREFETCH_AHEAD_MAX)
     }
 
-    fn prefetch_bounds(&self, ahead: usize) -> (usize, usize) {
-        let min_idx = self.current_page.saturating_sub(PREFETCH_BEHIND);
-        let max_idx = (self.current_page + ahead).min(self.total_pages - 1);
-        (min_idx, max_idx)
+    fn prefetch_bounds(&self, spread_mode: SpreadMode, ahead: usize) -> (usize, usize) {
+        let last = self.total_pages - 1;
+        match spread_mode {
+            SpreadMode::Vertical => {
+                let start = self.vertical_visible_range.0.min(last);
+                let end = self.vertical_visible_range.1.min(last).max(start);
+                (
+                    start.saturating_sub(PREFETCH_BEHIND),
+                    (end + ahead).min(last),
+                )
+            }
+            SpreadMode::Single | SpreadMode::Double => (
+                self.current_page.saturating_sub(PREFETCH_BEHIND),
+                (self.current_page + ahead).min(last),
+            ),
+        }
     }
 
     fn desired_target(
         &self,
         index: usize,
         spread_mode: SpreadMode,
+        viewport_width_px: u32,
         viewport_height_px: u32,
+        vertical_width_pct: f32,
     ) -> TargetSize {
+        if spread_mode == SpreadMode::Vertical {
+            return TargetSize::FitWidth(target_width_for_zoom(
+                viewport_width_px,
+                vertical_width_pct,
+                self.zoom,
+            ));
+        }
         if self.visible_pages(spread_mode).contains(&index) {
             TargetSize::FitHeight(target_height_for_zoom(viewport_height_px, self.zoom))
         } else {
@@ -203,12 +290,7 @@ struct EpubViewState {
 }
 
 impl EpubViewState {
-    fn new(
-        path: PathBuf,
-        book: Arc<EpubBook>,
-        start_chapter: usize,
-        start_block: usize,
-    ) -> Self {
+    fn new(path: PathBuf, book: Arc<EpubBook>, start_chapter: usize, start_block: usize) -> Self {
         let total = book.chapters.len();
         let target_ch = if total == 0 {
             0
@@ -278,14 +360,11 @@ impl EpubViewState {
     }
 
     fn chapter_uses_image(&self, chapter_idx: usize, path: &str) -> bool {
-        self.book
-            .chapters
-            .get(chapter_idx)
-            .is_some_and(|ch| {
-                ch.blocks
-                    .iter()
-                    .any(|b| matches!(b, EpubBlock::Image { path: p } if p == path))
-            })
+        self.book.chapters.get(chapter_idx).is_some_and(|ch| {
+            ch.blocks
+                .iter()
+                .any(|b| matches!(b, EpubBlock::Image { path: p } if p == path))
+        })
     }
 
     pub(super) fn has_missing_images(&self) -> bool {
@@ -382,9 +461,7 @@ impl EpubViewState {
                 break;
             };
             if let Some(removed) = self.textures.remove(&victim) {
-                self.textures_bytes = self
-                    .textures_bytes
-                    .saturating_sub(removed.vram_bytes());
+                self.textures_bytes = self.textures_bytes.saturating_sub(removed.vram_bytes());
             }
         }
     }
@@ -415,13 +492,16 @@ pub struct CbzApp {
     generation: u64,
     doc: ActiveDocument,
     spread_mode: SpreadMode,
+    last_paged_mode: SpreadMode,
     rtl_mode: bool,
     show_hud: bool,
     show_about: bool,
     settings: AppSettings,
     show_settings: bool,
     dragging_slider: bool,
+    viewport_width_px: u32,
     viewport_height_px: u32,
+    state_dirty_since: Option<Instant>,
     fullscreen_fallback: bool,
     status_msg: Option<String>,
     pending_resume_page: Option<usize>,
@@ -466,13 +546,16 @@ impl CbzApp {
             pending_resume_block: None,
             resume_target: None,
             spread_mode: SpreadMode::Single,
+            last_paged_mode: SpreadMode::Single,
             rtl_mode: false,
             show_hud: true,
             settings: state.settings,
             show_settings: false,
             dragging_slider: false,
             show_about: false,
+            viewport_width_px: 0,
             viewport_height_px: 0,
+            state_dirty_since: None,
             fullscreen_fallback: false,
             status_msg: None,
         };
@@ -498,6 +581,7 @@ impl CbzApp {
     pub(super) fn open_file_at(&mut self, path: PathBuf, start_page: usize, start_block: usize) {
         self.generation = self.generation.wrapping_add(1);
         self.doc = ActiveDocument::Empty;
+        self.state_dirty_since = None;
         self.pending_resume_page = Some(start_page);
         self.pending_resume_block = Some(start_block);
         self.status_msg = Some(format!("Loading {}...", path.display()));
@@ -516,16 +600,72 @@ impl CbzApp {
         }
     }
 
+    pub(super) fn vertical_width_pct(&self) -> f32 {
+        DEFAULT_VERTICAL_WIDTH_PCT
+    }
+
+    pub(super) fn vertical_page_gap(&self) -> f32 {
+        DEFAULT_VERTICAL_PAGE_GAP
+    }
+
+    pub(super) fn mark_state_dirty(&mut self) {
+        if self.settings.resume_mode != ResumeMode::Off {
+            self.state_dirty_since = Some(Instant::now());
+        }
+    }
+
     fn toggle_spread_mode(&mut self) {
-        self.spread_mode = match self.spread_mode {
-            SpreadMode::Single => SpreadMode::Double,
-            SpreadMode::Double => SpreadMode::Single,
+        let next = if self.spread_mode == SpreadMode::Vertical {
+            self.last_paged_mode
+        } else {
+            match self.spread_mode {
+                SpreadMode::Single => SpreadMode::Double,
+                SpreadMode::Double | SpreadMode::Vertical => SpreadMode::Single,
+            }
         };
+        self.spread_mode = next;
+        self.last_paged_mode = next;
         if let ActiveDocument::Comic(comic) = &mut self.doc {
             comic.current_page = comic.normalize_page(comic.current_page, self.spread_mode);
             comic.clear_view_transform();
+            comic.vertical_pending_anchor = None;
+            comic.vertical_pending_scroll_y = None;
         }
         self.sync_cache();
+    }
+
+    pub(super) fn toggle_vertical_mode(&mut self) {
+        if self.spread_mode == SpreadMode::Vertical {
+            self.spread_mode = self.last_paged_mode;
+            if let ActiveDocument::Comic(comic) = &mut self.doc {
+                comic.current_page = comic.normalize_page(comic.current_page, self.spread_mode);
+                comic.clear_view_transform();
+                comic.vertical_pending_anchor = None;
+                comic.vertical_pending_scroll_y = None;
+            }
+        } else {
+            self.last_paged_mode = self.spread_mode;
+            self.spread_mode = SpreadMode::Vertical;
+            if let ActiveDocument::Comic(comic) = &mut self.doc {
+                comic.clear_view_transform();
+                let cur = comic.current_page;
+                comic.vertical_visible_range = (cur, cur);
+                comic.vertical_last_anchor = None;
+                comic.vertical_last_col_w = 0.0;
+                comic.vertical_pending_scroll_y = None;
+                comic.vertical_pending_anchor = Some(VerticalAnchor::PageTop(cur));
+            }
+        }
+        self.sync_cache();
+    }
+
+    fn scroll_vertical_by(&mut self, direction: f32) {
+        if let ActiveDocument::Comic(comic) = &mut self.doc {
+            let step = comic.vertical_last_viewport_h.max(200.0) * VERTICAL_SCROLL_STEP_FRAC;
+            let target = (comic.vertical_scroll_y + direction * step)
+                .clamp(0.0, comic.vertical_last_max_scroll);
+            comic.vertical_pending_scroll_y = Some(target);
+        }
     }
 
     fn current_zoom(&self) -> f32 {
@@ -643,11 +783,20 @@ impl CbzApp {
             self.go_to_epub_chapter(page, false);
             return;
         }
+        let spread_mode = self.spread_mode;
         let changed = if let ActiveDocument::Comic(comic) = &mut self.doc {
             if comic.total_pages == 0 {
                 false
+            } else if spread_mode == SpreadMode::Vertical {
+                let target = page.min(comic.total_pages - 1);
+                comic.current_page = target;
+                comic.vertical_visible_range = (target, target);
+                comic.vertical_pending_scroll_y = None;
+                comic.vertical_pending_anchor = Some(VerticalAnchor::PageTop(target));
+                comic.nav_times.push_back(Instant::now());
+                true
             } else {
-                let target = comic.normalize_page(page, self.spread_mode);
+                let target = comic.normalize_page(page, spread_mode);
                 if target != comic.current_page {
                     comic.current_page = target;
                     comic.nav_times.push_back(Instant::now());
@@ -661,6 +810,7 @@ impl CbzApp {
             false
         };
         if changed {
+            self.mark_state_dirty();
             self.sync_cache();
         }
     }
@@ -669,6 +819,7 @@ impl CbzApp {
         enum NextAction {
             None,
             SyncEpubImages,
+            ScrollVertical,
             GoToPage(usize),
         }
 
@@ -698,6 +849,9 @@ impl CbzApp {
                     NextAction::GoToPage(epub.current_chapter.saturating_add(1))
                 }
             }
+            ActiveDocument::Comic(_) if spread_mode == SpreadMode::Vertical => {
+                NextAction::ScrollVertical
+            }
             ActiveDocument::Comic(comic) => NextAction::GoToPage(
                 comic
                     .current_page
@@ -708,6 +862,7 @@ impl CbzApp {
         match action {
             NextAction::None => {}
             NextAction::SyncEpubImages => self.sync_epub_images(),
+            NextAction::ScrollVertical => self.scroll_vertical_by(1.0),
             NextAction::GoToPage(target) => self.go_to_page(target),
         }
     }
@@ -716,6 +871,7 @@ impl CbzApp {
         enum PrevAction {
             None,
             SyncEpubImages,
+            ScrollVertical,
             EpubChapterEnd(usize),
             GoToPage(usize),
         }
@@ -745,6 +901,9 @@ impl CbzApp {
                     PrevAction::GoToPage(epub.current_chapter.saturating_sub(1))
                 }
             }
+            ActiveDocument::Comic(_) if spread_mode == SpreadMode::Vertical => {
+                PrevAction::ScrollVertical
+            }
             ActiveDocument::Comic(comic) => PrevAction::GoToPage(
                 comic
                     .current_page
@@ -755,6 +914,7 @@ impl CbzApp {
         match action {
             PrevAction::None => {}
             PrevAction::SyncEpubImages => self.sync_epub_images(),
+            PrevAction::ScrollVertical => self.scroll_vertical_by(-1.0),
             PrevAction::EpubChapterEnd(ch) => self.go_to_epub_chapter(ch, true),
             PrevAction::GoToPage(target) => self.go_to_page(target),
         }
@@ -910,9 +1070,24 @@ impl CbzApp {
     }
 
     fn update_viewport_and_settle(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect) {
-        let px_h = (viewport_rect.height() * ctx.pixels_per_point()).round() as u32;
-        if px_h >= MIN_TARGET_H && px_h.abs_diff(self.viewport_height_px) > REDECODE_TOLERANCE_PX {
+        let ppp = ctx.pixels_per_point();
+        let px_w = (viewport_rect.width() * ppp).round() as u32;
+        let px_h = (viewport_rect.height() * ppp).round() as u32;
+
+        let width_changed =
+            px_w >= MIN_TARGET_H && px_w.abs_diff(self.viewport_width_px) > REDECODE_TOLERANCE_PX;
+        let height_changed =
+            px_h >= MIN_TARGET_H && px_h.abs_diff(self.viewport_height_px) > REDECODE_TOLERANCE_PX;
+
+        if width_changed {
+            self.viewport_width_px = px_w;
+        }
+        if height_changed {
             self.viewport_height_px = px_h;
+        }
+        if (self.spread_mode == SpreadMode::Vertical && width_changed)
+            || (self.spread_mode != SpreadMode::Vertical && height_changed)
+        {
             self.mark_view_dirty();
         }
 
@@ -931,11 +1106,31 @@ impl CbzApp {
         if should_sync {
             self.sync_cache();
         }
+
+        if let Some(since) = self.state_dirty_since {
+            let elapsed = since.elapsed();
+            if elapsed >= STATE_SAVE_DEBOUNCE {
+                self.state_dirty_since = None;
+                self.save_state();
+            } else {
+                ctx.request_repaint_after(STATE_SAVE_DEBOUNCE - elapsed);
+            }
+        }
     }
 
     fn reset_view(&mut self) {
+        let is_vertical = self.spread_mode == SpreadMode::Vertical;
         let changed = match &mut self.doc {
-            ActiveDocument::Comic(comic) => comic.clear_view_transform(),
+            ActiveDocument::Comic(comic) => {
+                if is_vertical && let Some(snap) = comic.vertical_last_anchor {
+                    comic.vertical_pending_anchor = Some(VerticalAnchor::KeepPoint {
+                        page: snap.focal_page,
+                        frac: snap.focal_frac,
+                        viewport_y: snap.focal_viewport_y,
+                    });
+                }
+                comic.clear_view_transform()
+            }
             _ => false,
         };
         if changed {
@@ -945,10 +1140,18 @@ impl CbzApp {
 
     fn apply_zoom(&mut self, zoom_delta: f32) {
         let sensitivity = self.settings.zoom_sensitivity;
+        let is_vertical = self.spread_mode == SpreadMode::Vertical;
         let changed = if let ActiveDocument::Comic(comic) = &mut self.doc {
             let scaled = zoom_delta.powf(sensitivity);
             let next = (comic.zoom * scaled).clamp(0.25, 5.0);
             if (next - comic.zoom).abs() > f32::EPSILON {
+                if is_vertical && let Some(snap) = comic.vertical_last_anchor {
+                    comic.vertical_pending_anchor = Some(VerticalAnchor::KeepPoint {
+                        page: snap.focal_page,
+                        frac: snap.focal_frac,
+                        viewport_y: snap.focal_viewport_y,
+                    });
+                }
                 comic.zoom = next;
                 true
             } else {
@@ -982,7 +1185,9 @@ impl CbzApp {
     pub(super) fn sync_cache(&mut self) {
         let generation = self.generation;
         let spread_mode = self.spread_mode;
+        let viewport_w = self.viewport_width_px;
         let viewport_h = self.viewport_height_px;
+        let vertical_width_pct = self.vertical_width_pct();
         let ActiveDocument::Comic(comic) = &mut self.doc else {
             return;
         };
@@ -990,8 +1195,8 @@ impl CbzApp {
             return;
         }
         let ahead = comic.dynamic_prefetch_ahead();
-        let (min_prefetch, max_prefetch) = comic.prefetch_bounds(ahead);
-        let (min_accept, max_accept) = comic.prefetch_bounds(PREFETCH_AHEAD_MAX);
+        let (min_prefetch, max_prefetch) = comic.prefetch_bounds(spread_mode, ahead);
+        let (min_accept, max_accept) = comic.prefetch_bounds(spread_mode, PREFETCH_AHEAD_MAX);
 
         comic
             .pending_uploads
@@ -1001,22 +1206,37 @@ impl CbzApp {
             .retain(|&idx, _| idx >= min_accept && idx <= max_accept);
 
         let visible = comic.visible_pages(spread_mode);
-        comic.textures.evict(comic.current_page, &visible);
+        let focus = if spread_mode == SpreadMode::Vertical {
+            visible.first().copied().unwrap_or(comic.current_page)
+        } else {
+            comic.current_page
+        };
+        comic.textures.evict(focus, &visible);
 
-        let visible_target = TargetSize::FitHeight(target_height_for_zoom(viewport_h, comic.zoom));
-        let prefetch_target = TargetSize::FitHeight(target_height_for_zoom(viewport_h, 1.0));
+        let (visible_target, prefetch_target) = if spread_mode == SpreadMode::Vertical {
+            let t = TargetSize::FitWidth(target_width_for_zoom(
+                viewport_w,
+                vertical_width_pct,
+                comic.zoom,
+            ));
+            (t, t)
+        } else {
+            (
+                TargetSize::FitHeight(target_height_for_zoom(viewport_h, comic.zoom)),
+                TargetSize::FitHeight(target_height_for_zoom(viewport_h, 1.0)),
+            )
+        };
         let view_settled = comic.zoom_dirty_since.is_none();
 
         // Priority order: visible page(s) first, then forward-biased interleaved window.
         let mut priority: Vec<usize> = (min_prefetch..=max_prefetch).collect();
-        let cur = comic.current_page;
         priority.sort_by_key(|&idx| {
             if visible.contains(&idx) {
-                (0usize, idx.abs_diff(cur), 0u8)
-            } else if idx >= cur {
-                (1usize, (idx - cur) * 2, 0u8)
+                (0usize, idx.abs_diff(focus), 0u8)
+            } else if idx >= focus {
+                (1usize, (idx - focus) * 2, 0u8)
             } else {
-                (1usize, (cur - idx) * 3 + 1, 1u8)
+                (1usize, (focus - idx) * 3 + 1, 1u8)
             }
         });
 
@@ -1052,7 +1272,7 @@ impl CbzApp {
             }
         }
 
-        self.loader.set_jobs(generation, comic.current_page, jobs);
+        self.loader.set_jobs(generation, focus, jobs);
     }
 
     fn handle_worker_events(&mut self, ctx: &egui::Context) {
@@ -1067,6 +1287,7 @@ impl CbzApp {
                     path,
                     total_pages,
                     comic_info,
+                    page_dims,
                     ..
                 } => {
                     let header = comic_info
@@ -1091,6 +1312,7 @@ impl CbzApp {
                         total_pages,
                         start_page,
                         self.spread_mode,
+                        page_dims,
                     )));
                     self.sync_cache();
                     self.save_state();
@@ -1103,22 +1325,32 @@ impl CbzApp {
                     ..
                 } => {
                     let spread_mode = self.spread_mode;
+                    let viewport_w = self.viewport_width_px;
                     let viewport_h = self.viewport_height_px;
+                    let vertical_width_pct = self.vertical_width_pct();
                     let ActiveDocument::Comic(comic) = &mut self.doc else {
                         continue;
                     };
                     comic.page_errors.remove(&index);
+                    comic.record_page_dims(index, src_size);
 
                     if comic.total_pages == 0 {
                         continue;
                     }
-                    let (min_accept, max_accept) = comic.prefetch_bounds(PREFETCH_AHEAD_MAX);
+                    let (min_accept, max_accept) =
+                        comic.prefetch_bounds(spread_mode, PREFETCH_AHEAD_MAX);
                     if index < min_accept || index > max_accept {
                         continue;
                     }
 
                     // Ignore stale arrivals if we already have an equal or closer resolution.
-                    let desired = comic.desired_target(index, spread_mode, viewport_h);
+                    let desired = comic.desired_target(
+                        index,
+                        spread_mode,
+                        viewport_w,
+                        viewport_h,
+                        vertical_width_pct,
+                    );
                     let incoming_dist = resolution_distance(target, desired, src_size);
                     if let Some(existing) = comic.textures.get(index)
                         && resolution_distance(existing.target, desired, src_size) <= incoming_dist
@@ -1147,10 +1379,12 @@ impl CbzApp {
                     self.status_msg = Some(message);
                 }
                 WorkerEvent::PageError { index, message, .. } => {
+                    let spread_mode = self.spread_mode;
                     if let ActiveDocument::Comic(comic) = &mut self.doc
                         && comic.total_pages > 0
                     {
-                        let (min_accept, max_accept) = comic.prefetch_bounds(PREFETCH_AHEAD_MAX);
+                        let (min_accept, max_accept) =
+                            comic.prefetch_bounds(spread_mode, PREFETCH_AHEAD_MAX);
                         if index >= min_accept && index <= max_accept {
                             comic.page_errors.insert(index, message);
                         }
@@ -1250,6 +1484,45 @@ impl CbzApp {
         }
     }
 
+    fn go_to_last_page(&mut self) {
+        enum LastAction {
+            None,
+            EpubEnd(usize),
+            ComicPage(usize),
+            VerticalBottom,
+        }
+
+        let spread_mode = self.spread_mode;
+        let action = match &mut self.doc {
+            ActiveDocument::Epub(epub) if epub.total_chapters() > 0 => {
+                LastAction::EpubEnd(epub.total_chapters() - 1)
+            }
+            ActiveDocument::Comic(comic) if comic.total_pages > 0 => {
+                let last = comic.total_pages - 1;
+                if spread_mode == SpreadMode::Vertical {
+                    comic.current_page = last;
+                    comic.vertical_visible_range = (last, last);
+                    comic.vertical_pending_scroll_y = None;
+                    comic.vertical_pending_anchor = Some(VerticalAnchor::Bottom);
+                    LastAction::VerticalBottom
+                } else {
+                    LastAction::ComicPage(last)
+                }
+            }
+            _ => LastAction::None,
+        };
+
+        match action {
+            LastAction::None => {}
+            LastAction::EpubEnd(last) => self.go_to_epub_chapter(last, true),
+            LastAction::ComicPage(last) => self.go_to_page(last),
+            LastAction::VerticalBottom => {
+                self.mark_state_dirty();
+                self.sync_cache();
+            }
+        }
+    }
+
     fn handle_input(&mut self, ctx: &egui::Context) -> bool {
         // Drag-and-drop a supported comic or book anywhere onto the window.
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
@@ -1261,7 +1534,9 @@ impl CbzApp {
             self.open_file(path);
         }
 
-        let actions = hotkeys::poll_actions(ctx, !self.doc.is_epub() && self.rtl_mode);
+        let rtl_active =
+            !self.doc.is_epub() && self.spread_mode != SpreadMode::Vertical && self.rtl_mode;
+        let actions = hotkeys::poll_actions(ctx, rtl_active);
 
         // If Settings or About is open, let Esc unfocus active widgets (e.g. slider text
         // edits) before closing the dialog, and pause page hotkeys.
@@ -1289,17 +1564,7 @@ impl CbzApp {
                 Action::NextPage => self.next_page(),
                 Action::PrevPage => self.prev_page(),
                 Action::FirstPage => self.go_to_page(0),
-                Action::LastPage => match &self.doc {
-                    ActiveDocument::Epub(epub) if epub.total_chapters() > 0 => {
-                        let last = epub.total_chapters() - 1;
-                        self.go_to_epub_chapter(last, true);
-                    }
-                    ActiveDocument::Comic(comic) if comic.total_pages > 0 => {
-                        let last = comic.total_pages - 1;
-                        self.go_to_page(last);
-                    }
-                    _ => {}
-                },
+                Action::LastPage => self.go_to_last_page(),
                 Action::ToggleSpread => {
                     if self.doc.is_epub() {
                         self.toggle_epub_columns();
@@ -1307,7 +1572,13 @@ impl CbzApp {
                         self.toggle_spread_mode();
                     }
                 }
-                Action::ToggleRtl if !self.doc.is_epub() => self.rtl_mode = !self.rtl_mode,
+                Action::ToggleVertical if !self.doc.is_epub() => self.toggle_vertical_mode(),
+                Action::ToggleVertical => {}
+                Action::ToggleRtl
+                    if !self.doc.is_epub() && self.spread_mode != SpreadMode::Vertical =>
+                {
+                    self.rtl_mode = !self.rtl_mode;
+                }
                 Action::ToggleRtl => {}
                 Action::ToggleHud => self.show_hud = !self.show_hud,
                 Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
@@ -1342,7 +1613,8 @@ impl CbzApp {
         false
     }
 
-    pub(super) fn save_state(&self) {
+    pub(super) fn save_state(&mut self) {
+        self.state_dirty_since = None;
         let (last_file, last_page, last_epub_block, last_epub_label) =
             if self.settings.resume_mode == ResumeMode::Off {
                 (None, 0, 0, None)
@@ -1420,6 +1692,8 @@ impl eframe::App for CbzApp {
             .show(ui, |ui| {
                 if self.doc.is_epub() {
                     self.draw_epub_reader(ui);
+                } else if self.spread_mode == SpreadMode::Vertical {
+                    self.draw_vertical_reader(ui);
                 } else {
                     self.draw_canvas(ui);
                 }
@@ -1456,6 +1730,16 @@ fn target_height_for_zoom(viewport_height_px: u32, zoom: f32) -> u32 {
     };
     let h = (base_h as f32 * zoom).round() as u32;
     h.clamp(MIN_TARGET_H, MAX_TEX_DIM)
+}
+
+fn target_width_for_zoom(viewport_width_px: u32, width_pct: f32, zoom: f32) -> u32 {
+    let base_w = if viewport_width_px == 0 {
+        1200
+    } else {
+        viewport_width_px
+    };
+    let w = (base_w as f32 * (width_pct / 100.0) * zoom).round() as u32;
+    w.clamp(MIN_TARGET_H, MAX_TEX_DIM)
 }
 
 fn upload_one_comic_texture(

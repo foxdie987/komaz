@@ -6,6 +6,7 @@ pub enum Action {
     FirstPage,
     LastPage,
     ToggleSpread,
+    ToggleVertical,
     ToggleRtl,
     ToggleHud,
     ToggleFullscreen,
@@ -51,6 +52,12 @@ pub const KEYBINDS: &[Keybind] = &[
         keys: &[egui::Key::D],
         ctrl: false,
         description: "Toggle 1-Page / 2-Page spread (or EPUB columns)",
+    },
+    Keybind {
+        action: Action::ToggleVertical,
+        keys: &[egui::Key::V],
+        ctrl: false,
+        description: "Toggle Vertical / Webtoon mode",
     },
     Keybind {
         action: Action::ToggleRtl,

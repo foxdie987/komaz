@@ -79,12 +79,13 @@ impl CbzApp {
                         self.save_state();
                     }
                 } else {
-                    let spread_label = match self.spread_mode {
-                        SpreadMode::Single => "1 Page",
+                    let is_vertical = self.spread_mode == SpreadMode::Vertical;
+                    let spread_label = match self.last_paged_mode {
                         SpreadMode::Double => "2 Pages",
+                        _ => "1 Page",
                     };
                     if ui
-                        .button(spread_label)
+                        .selectable_label(!is_vertical, spread_label)
                         .on_hover_ui(|ui| {
                             ui.label(format!(
                                 "Toggle 1-Page / 2-Page spread ({})",
@@ -96,18 +97,33 @@ impl CbzApp {
                         self.toggle_spread_mode();
                     }
 
-                    let rtl_label = if self.rtl_mode { "RTL" } else { "LTR" };
                     if ui
-                        .button(rtl_label)
+                        .selectable_label(is_vertical, "Vertical")
                         .on_hover_ui(|ui| {
                             ui.label(format!(
-                                "Toggle Manga Right-to-Left ({})",
-                                hotkeys::primary_label(Action::ToggleRtl)
+                                "Toggle Vertical / Webtoon mode ({})",
+                                hotkeys::primary_label(Action::ToggleVertical)
                             ));
                         })
                         .clicked()
                     {
-                        self.rtl_mode = !self.rtl_mode;
+                        self.toggle_vertical_mode();
+                    }
+
+                    if !is_vertical {
+                        let rtl_label = if self.rtl_mode { "RTL" } else { "LTR" };
+                        if ui
+                            .button(rtl_label)
+                            .on_hover_ui(|ui| {
+                                ui.label(format!(
+                                    "Toggle Manga Right-to-Left ({})",
+                                    hotkeys::primary_label(Action::ToggleRtl)
+                                ));
+                            })
+                            .clicked()
+                        {
+                            self.rtl_mode = !self.rtl_mode;
+                        }
                     }
 
                     ui.separator();
@@ -290,8 +306,7 @@ impl CbzApp {
 
         ui.horizontal(|ui| {
             let mut page_display = current_idx + 1;
-            let slider =
-                egui::Slider::new(&mut page_display, 1..=total_items).show_value(false);
+            let slider = egui::Slider::new(&mut page_display, 1..=total_items).show_value(false);
 
             ui.spacing_mut().slider_width = (ui.available_width() - label_reserve).max(80.0);
             let resp = ui.add(slider);

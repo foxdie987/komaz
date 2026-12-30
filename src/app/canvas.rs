@@ -85,10 +85,7 @@ impl CbzApp {
             ui.vertical_centered(|ui| {
                 ui.add_space((rect.height() * 0.42).max(20.0));
                 for (idx, err) in &failed {
-                    ui.colored_label(
-                        egui::Color32::LIGHT_RED,
-                        format!("Page {}: {err}", idx + 1),
-                    );
+                    ui.colored_label(egui::Color32::LIGHT_RED, format!("Page {}: {err}", idx + 1));
                 }
                 ui.add_space(8.0);
                 if ui.button("Retry").clicked() {
@@ -139,7 +136,7 @@ impl CbzApp {
 
         if let ActiveDocument::Comic(comic) = &mut self.doc {
             match self.spread_mode {
-                SpreadMode::Single => {
+                SpreadMode::Single | SpreadMode::Vertical => {
                     if let Some(cached) = comic.textures.get(comic.current_page) {
                         let img_size = fit_size(cached.size_vec2(), rect.size()) * comic.zoom;
                         comic.pan = clamp_pan(comic.pan, img_size, rect.size());
@@ -192,9 +189,7 @@ impl CbzApp {
                             l_page.paint(&painter, l_rect);
                             r_page.paint(&painter, r_rect);
                         }
-                        (Some(first_page), None)
-                            if comic.current_page + 1 >= comic.total_pages =>
-                        {
+                        (Some(first_page), None) if comic.current_page + 1 >= comic.total_pages => {
                             let img_size =
                                 fit_size(first_page.size_vec2(), rect.size()) * comic.zoom;
                             comic.pan = clamp_pan(comic.pan, img_size, rect.size());

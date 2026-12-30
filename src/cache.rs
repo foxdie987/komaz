@@ -184,15 +184,12 @@ mod tests {
             TargetSize::FitWidth(800),
         ));
         assert!(
-            resolution_distance(
-                TargetSize::FitWidth(800),
-                TargetSize::FitWidth(800),
-                strip,
-            ) < resolution_distance(
-                TargetSize::FitHeight(1080),
-                TargetSize::FitWidth(800),
-                strip,
-            )
+            resolution_distance(TargetSize::FitWidth(800), TargetSize::FitWidth(800), strip,)
+                < resolution_distance(
+                    TargetSize::FitHeight(1080),
+                    TargetSize::FitWidth(800),
+                    strip,
+                )
         );
 
         // Small page already at full native resolution in both modes: no re-decode needed.

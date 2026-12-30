@@ -27,7 +27,6 @@ pub enum WorkerEvent {
         path: PathBuf,
         total_pages: usize,
         comic_info: Option<ComicInfo>,
-        #[allow(dead_code)] // Consumed in vertical/webtoon reading mode
         page_dims: Option<Vec<[u32; 2]>>,
     },
     EpubOpened {

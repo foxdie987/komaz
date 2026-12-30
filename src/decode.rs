@@ -11,7 +11,6 @@ const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TargetSize {
     FitHeight(u32),
-    #[allow(dead_code)] // Consumed in vertical/webtoon reading mode
     FitWidth(u32),
 }
 
@@ -200,7 +199,11 @@ mod tests {
     #[test]
     fn decode_error_uses_generic_image_label() {
         let mut resizer = Resizer::new();
-        let err = match decode_and_downscale(b"not an image", TargetSize::FitHeight(1080), &mut resizer) {
+        let err = match decode_and_downscale(
+            b"not an image",
+            TargetSize::FitHeight(1080),
+            &mut resizer,
+        ) {
             Ok(_) => panic!("expected decode failure"),
             Err(e) => e,
         };

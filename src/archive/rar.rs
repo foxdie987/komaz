@@ -1,8 +1,6 @@
 use super::comic_info::{ComicInfo, is_comic_info, parse_comic_info};
 use super::stream::{StreamAction, StreamHandle, StreamShared};
-use super::{
-    ArchiveBackend, ComicArchive, build_ordinal_map, is_ignored_path, is_supported_image,
-};
+use super::{ArchiveBackend, ComicArchive, build_ordinal_map, is_ignored_path, is_supported_image};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;

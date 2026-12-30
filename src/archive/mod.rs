@@ -156,10 +156,12 @@ impl ComicArchive {
         }
     }
 
-    /// Immediately stops any background streamer thread and unblocks waiting workers.
+    /// Immediately stops any background streamer or PDF render workers and unblocks waiters.
     pub fn cancel(&self) {
-        if let ArchiveBackend::Streamed(h) = &self.backend {
-            h.shared.close();
+        match &self.backend {
+            ArchiveBackend::Streamed(h) => h.shared.close(),
+            ArchiveBackend::Pdf(pdf) => pdf.cancel(),
+            _ => {}
         }
     }
 
@@ -177,7 +179,7 @@ impl ComicArchive {
         }
 
         if let ArchiveBackend::Pdf(pdf) = &self.backend {
-            return pdf.render_page(index, target).map(Some);
+            return pdf.render_page(index, target);
         }
 
         let Some(bytes) = self.read_page_bytes(index, is_cancelled)? else {

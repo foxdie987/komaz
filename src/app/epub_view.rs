@@ -622,7 +622,8 @@ impl CbzApp {
                                     if ui.button("← Previous Page").clicked() {
                                         nav_cmd = Some(NavCmd::PrevSpread);
                                     }
-                                } else if current > 0 && ui.button("← Previous Chapter").clicked() {
+                                } else if current > 0 && ui.button("← Previous Chapter").clicked()
+                                {
                                     nav_cmd = Some(NavCmd::PrevChapter);
                                 }
 
@@ -815,14 +816,7 @@ impl CbzApp {
                                         (top_y - scroll_origin_y - 12.0).max(0.0)
                                     });
                                 }
-                                draw_epub_block(
-                                    ui,
-                                    block,
-                                    &epub.textures,
-                                    col_w,
-                                    max_img_h,
-                                    style,
-                                );
+                                draw_epub_block(ui, block, &epub.textures, col_w, max_img_h, style);
                                 let bot_y = ui.cursor().top();
                                 if first_visible_block.is_none()
                                     && bot_y > top_y
