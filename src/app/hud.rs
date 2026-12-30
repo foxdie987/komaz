@@ -1,4 +1,4 @@
-use super::{CbzApp, SpreadMode};
+use super::{ActiveDocument, CbzApp, SpreadMode};
 use crate::hotkeys::{self, Action};
 
 impl CbzApp {
@@ -25,14 +25,16 @@ impl CbzApp {
 
                 ui.separator();
 
-                if self.is_epub_mode() {
+                if self.doc.is_epub() {
+                    let show_toc = matches!(&self.doc, ActiveDocument::Epub(e) if e.show_toc);
                     if ui
-                        .selectable_label(self.show_toc, "Chapters")
+                        .selectable_label(show_toc, "Chapters")
                         .on_hover_text("Toggle chapter list")
                         .clicked()
+                        && let ActiveDocument::Epub(epub) = &mut self.doc
                     {
-                        self.show_toc = !self.show_toc;
-                        self.toc_scroll_to_current = self.show_toc;
+                        epub.show_toc = !epub.show_toc;
+                        epub.toc_scroll_to_current = epub.show_toc;
                     }
 
                     if ui
@@ -117,7 +119,7 @@ impl CbzApp {
                     {
                         self.apply_zoom(0.8);
                     }
-                    let zoom_pct = format!("{}%", (self.zoom * 100.0).round() as u32);
+                    let zoom_pct = format!("{}%", (self.current_zoom() * 100.0).round() as u32);
                     if ui
                         .button(zoom_pct)
                         .on_hover_ui(|ui| {
@@ -231,9 +233,10 @@ impl CbzApp {
         ctx: &egui::Context,
         viewport_rect: egui::Rect,
     ) {
+        let toc_open = matches!(&self.doc, ActiveDocument::Epub(e) if e.show_toc);
         let hover_bottom = !self.show_about
             && !self.show_settings
-            && !(self.is_epub_mode() && self.show_toc)
+            && !toc_open
             && ctx.input(|i| {
                 i.pointer
                     .hover_pos()
@@ -256,12 +259,40 @@ impl CbzApp {
     }
 
     fn draw_page_slider(&mut self, ui: &mut egui::Ui) -> bool {
-        ui.horizontal(|ui| {
-            let mut page_display = self.current_page + 1;
-            let slider =
-                egui::Slider::new(&mut page_display, 1..=self.total_pages).show_value(false);
+        let (current_idx, total_items, label_reserve, page_label) = match &self.doc {
+            ActiveDocument::Empty => return false,
+            ActiveDocument::Epub(epub) => {
+                let total = epub.total_chapters();
+                if total == 0 {
+                    return false;
+                }
+                let label = epub.book.short_section_label(epub.current_chapter);
+                (epub.current_chapter, total, 155.0, label)
+            }
+            ActiveDocument::Comic(comic) => {
+                if comic.total_pages == 0 {
+                    return false;
+                }
+                let label = match self.spread_mode {
+                    SpreadMode::Double if comic.current_page + 1 < comic.total_pages => {
+                        format!(
+                            "{}-{} / {}",
+                            comic.current_page + 1,
+                            comic.current_page + 2,
+                            comic.total_pages
+                        )
+                    }
+                    _ => format!("{} / {}", comic.current_page + 1, comic.total_pages),
+                };
+                (comic.current_page, comic.total_pages, 130.0, label)
+            }
+        };
 
-            let label_reserve = if self.is_epub_mode() { 155.0 } else { 130.0 };
+        ui.horizontal(|ui| {
+            let mut page_display = current_idx + 1;
+            let slider =
+                egui::Slider::new(&mut page_display, 1..=total_items).show_value(false);
+
             ui.spacing_mut().slider_width = (ui.available_width() - label_reserve).max(80.0);
             let resp = ui.add(slider);
             if resp.changed() {
@@ -274,26 +305,6 @@ impl CbzApp {
                 ui.ctx().memory_mut(|m| m.surrender_focus(id));
             }
 
-            let page_label = if self.is_epub_mode() {
-                self.epub_book
-                    .as_ref()
-                    .map(|b| b.short_section_label(self.current_page))
-                    .unwrap_or_else(|| {
-                        format!("Ch. {} / {}", self.current_page + 1, self.total_pages)
-                    })
-            } else {
-                match self.spread_mode {
-                    SpreadMode::Double if self.current_page + 1 < self.total_pages => {
-                        format!(
-                            "{}-{} / {}",
-                            self.current_page + 1,
-                            self.current_page + 2,
-                            self.total_pages
-                        )
-                    }
-                    _ => format!("{} / {}", self.current_page + 1, self.total_pages),
-                }
-            };
             ui.label(page_label);
             resp.dragged()
         })

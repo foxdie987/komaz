@@ -1,9 +1,10 @@
-use super::{CbzApp, SpreadMode};
+use super::{ActiveDocument, CbzApp, SpreadMode};
 use crate::state::{PageNavMode, PanMode, ResumeMode};
 
 impl CbzApp {
     pub(super) fn draw_canvas(&mut self, ui: &mut egui::Ui) {
-        if self.total_pages == 0 {
+        let has_pages = matches!(&self.doc, ActiveDocument::Comic(c) if c.total_pages > 0);
+        if !has_pages {
             let rect = ui.max_rect();
 
             if let Some(tex) = &self.logo_texture {
@@ -69,36 +70,41 @@ impl CbzApp {
         }
 
         // If any visible page failed to decode, display the error with a Retry button.
-        if !self.page_errors.is_empty() {
-            let failed: Vec<usize> = self
-                .visible_pages()
+        let failed: Vec<(usize, String)> = match &self.doc {
+            ActiveDocument::Comic(comic) if !comic.page_errors.is_empty() => comic
+                .visible_pages(self.spread_mode)
                 .into_iter()
-                .filter(|idx| self.page_errors.contains_key(idx))
-                .collect();
+                .filter_map(|idx| comic.page_errors.get(&idx).map(|err| (idx, err.clone())))
+                .collect(),
+            _ => Vec::new(),
+        };
 
-            if !failed.is_empty() {
-                let rect = ui.max_rect();
-                ui.vertical_centered(|ui| {
-                    ui.add_space((rect.height() * 0.42).max(20.0));
-                    for &idx in &failed {
-                        if let Some(err) = self.page_errors.get(&idx) {
-                            ui.colored_label(
-                                egui::Color32::LIGHT_RED,
-                                format!("Page {}: {err}", idx + 1),
-                            );
-                        }
+        if !failed.is_empty() {
+            let rect = ui.max_rect();
+            let mut retry_clicked = false;
+            ui.vertical_centered(|ui| {
+                ui.add_space((rect.height() * 0.42).max(20.0));
+                for (idx, err) in &failed {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_RED,
+                        format!("Page {}: {err}", idx + 1),
+                    );
+                }
+                ui.add_space(8.0);
+                if ui.button("Retry").clicked() {
+                    retry_clicked = true;
+                }
+            });
+            if retry_clicked {
+                if let ActiveDocument::Comic(comic) = &mut self.doc {
+                    for (idx, _) in &failed {
+                        comic.page_errors.remove(idx);
                     }
-                    ui.add_space(8.0);
-                    if ui.button("Retry").clicked() {
-                        for &idx in &failed {
-                            self.page_errors.remove(&idx);
-                        }
-                        self.sync_cache();
-                    }
-                });
-                self.draw_nav_arrows(ui, rect, !self.show_about && !self.show_settings);
-                return;
+                }
+                self.sync_cache();
             }
+            self.draw_nav_arrows(ui, rect, !self.show_about && !self.show_settings);
+            return;
         }
 
         let sense = match self.settings.page_nav_mode {
@@ -118,77 +124,86 @@ impl CbzApp {
             PanMode::CtrlDrag => ctrl_held,
             PanMode::Drag => true,
         };
-        if response.dragged() && can_pan {
-            self.pan += response.drag_delta();
+        if response.dragged()
+            && can_pan
+            && let ActiveDocument::Comic(comic) = &mut self.doc
+        {
+            comic.pan += response.drag_delta();
         }
 
         if self.settings.page_nav_mode == PageNavMode::ClickZones {
             self.handle_click_zones(ui, rect, &response, ctrl_held);
         }
 
-        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         let painter = ui.painter_at(rect);
 
-        match self.spread_mode {
-            SpreadMode::Single => {
-                if let Some(cached) = self.textures.get(self.current_page) {
-                    let tex = &cached.texture;
-                    let img_size = fit_size(tex.size_vec2(), rect.size()) * self.zoom;
-                    self.pan = clamp_pan(self.pan, img_size, rect.size());
-                    let img_rect = egui::Rect::from_center_size(rect.center() + self.pan, img_size);
-                    painter.image(tex.id(), img_rect, uv, egui::Color32::WHITE);
-                } else {
-                    draw_loading(&painter, rect);
-                }
-            }
-            SpreadMode::Double => {
-                let first = self.textures.get(self.current_page).map(|c| &c.texture);
-                let second = self.textures.get(self.current_page + 1).map(|c| &c.texture);
-
-                match (first, second) {
-                    (Some(first_tex), Some(second_tex)) => {
-                        let (l_tex, r_tex) = if self.rtl_mode {
-                            (second_tex, first_tex)
-                        } else {
-                            (first_tex, second_tex)
-                        };
-
-                        let gap = 6.0;
-                        let l_sz = l_tex.size_vec2();
-                        let r_sz = r_tex.size_vec2();
-
-                        let norm_l_w = l_sz.x / l_sz.y;
-                        let norm_r_w = r_sz.x / r_sz.y;
-                        let combined_aspect = norm_l_w + norm_r_w;
-
-                        let avail = egui::vec2((rect.width() - gap).max(1.0), rect.height());
-                        let base_h = (avail.y).min(avail.x / combined_aspect) * self.zoom;
-                        let l_draw = egui::vec2(norm_l_w * base_h, base_h);
-                        let r_draw = egui::vec2(norm_r_w * base_h, base_h);
-                        let total_w = l_draw.x + gap + r_draw.x;
-
-                        self.pan = clamp_pan(self.pan, egui::vec2(total_w, base_h), rect.size());
-                        let center = rect.center() + self.pan;
-                        let left_x = center.x - total_w * 0.5;
-                        let top_y = center.y - base_h * 0.5;
-
-                        let l_rect = egui::Rect::from_min_size(egui::pos2(left_x, top_y), l_draw);
-                        let r_rect = egui::Rect::from_min_size(
-                            egui::pos2(left_x + l_draw.x + gap, top_y),
-                            r_draw,
-                        );
-
-                        painter.image(l_tex.id(), l_rect, uv, egui::Color32::WHITE);
-                        painter.image(r_tex.id(), r_rect, uv, egui::Color32::WHITE);
-                    }
-                    (Some(first_tex), None) if self.current_page + 1 >= self.total_pages => {
-                        let img_size = fit_size(first_tex.size_vec2(), rect.size()) * self.zoom;
-                        self.pan = clamp_pan(self.pan, img_size, rect.size());
+        if let ActiveDocument::Comic(comic) = &mut self.doc {
+            match self.spread_mode {
+                SpreadMode::Single => {
+                    if let Some(cached) = comic.textures.get(comic.current_page) {
+                        let img_size = fit_size(cached.size_vec2(), rect.size()) * comic.zoom;
+                        comic.pan = clamp_pan(comic.pan, img_size, rect.size());
                         let img_rect =
-                            egui::Rect::from_center_size(rect.center() + self.pan, img_size);
-                        painter.image(first_tex.id(), img_rect, uv, egui::Color32::WHITE);
+                            egui::Rect::from_center_size(rect.center() + comic.pan, img_size);
+                        cached.paint(&painter, img_rect);
+                    } else {
+                        draw_loading(&painter, rect);
                     }
-                    _ => draw_loading(&painter, rect),
+                }
+                SpreadMode::Double => {
+                    let first = comic.textures.get(comic.current_page);
+                    let second = comic.textures.get(comic.current_page + 1);
+
+                    match (first, second) {
+                        (Some(first_page), Some(second_page)) => {
+                            let (l_page, r_page) = if self.rtl_mode {
+                                (second_page, first_page)
+                            } else {
+                                (first_page, second_page)
+                            };
+
+                            let gap = 6.0;
+                            let l_sz = l_page.size_vec2();
+                            let r_sz = r_page.size_vec2();
+
+                            let norm_l_w = l_sz.x / l_sz.y;
+                            let norm_r_w = r_sz.x / r_sz.y;
+                            let combined_aspect = norm_l_w + norm_r_w;
+
+                            let avail = egui::vec2((rect.width() - gap).max(1.0), rect.height());
+                            let base_h = (avail.y).min(avail.x / combined_aspect) * comic.zoom;
+                            let l_draw = egui::vec2(norm_l_w * base_h, base_h);
+                            let r_draw = egui::vec2(norm_r_w * base_h, base_h);
+                            let total_w = l_draw.x + gap + r_draw.x;
+
+                            comic.pan =
+                                clamp_pan(comic.pan, egui::vec2(total_w, base_h), rect.size());
+                            let center = rect.center() + comic.pan;
+                            let left_x = center.x - total_w * 0.5;
+                            let top_y = center.y - base_h * 0.5;
+
+                            let l_rect =
+                                egui::Rect::from_min_size(egui::pos2(left_x, top_y), l_draw);
+                            let r_rect = egui::Rect::from_min_size(
+                                egui::pos2(left_x + l_draw.x + gap, top_y),
+                                r_draw,
+                            );
+
+                            l_page.paint(&painter, l_rect);
+                            r_page.paint(&painter, r_rect);
+                        }
+                        (Some(first_page), None)
+                            if comic.current_page + 1 >= comic.total_pages =>
+                        {
+                            let img_size =
+                                fit_size(first_page.size_vec2(), rect.size()) * comic.zoom;
+                            comic.pan = clamp_pan(comic.pan, img_size, rect.size());
+                            let img_rect =
+                                egui::Rect::from_center_size(rect.center() + comic.pan, img_size);
+                            first_page.paint(&painter, img_rect);
+                        }
+                        _ => draw_loading(&painter, rect),
+                    }
                 }
             }
         }
@@ -210,7 +225,7 @@ impl CbzApp {
         response: &egui::Response,
         ctrl_held: bool,
     ) {
-        if self.total_pages <= 1
+        if self.doc.total_items() <= 1
             || self.show_about
             || self.show_settings
             || self.dragging_slider
@@ -247,7 +262,7 @@ impl CbzApp {
     }
 
     fn draw_nav_arrows(&mut self, ui: &mut egui::Ui, rect: egui::Rect, allow_hover: bool) {
-        if !allow_hover || self.dragging_slider || self.total_pages <= 1 {
+        if !allow_hover || self.dragging_slider || self.doc.total_items() <= 1 {
             return;
         }
         let Some(pos) = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))

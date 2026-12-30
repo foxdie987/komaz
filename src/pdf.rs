@@ -1,4 +1,4 @@
-use crate::decode::{DecodedPage, DecodedPixels, MAX_TEX_DIM};
+use crate::decode::{DecodedPage, DecodedPixels, MAX_DECODE_DIM, MAX_TEX_DIM, TargetSize};
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
@@ -6,6 +6,9 @@ use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+
+/// Caps a single rendered PDF page at ~256 MiB RGBA (`64M` pixels).
+const MAX_PDF_PIXELS: f32 = 64_000_000.0;
 
 pub struct PdfDocument {
     pdf: Pdf,
@@ -28,7 +31,21 @@ impl PdfDocument {
         self.pdf.pages().len()
     }
 
-    pub fn render_page(&self, index: usize, target_h: u32) -> Result<DecodedPage, String> {
+    pub fn page_dimensions(&self) -> Vec<[u32; 2]> {
+        self.pdf
+            .pages()
+            .iter()
+            .map(|page| {
+                let (w_pt, h_pt) = page.render_dimensions();
+                [
+                    w_pt.max(1.0).round() as u32,
+                    h_pt.max(1.0).round() as u32,
+                ]
+            })
+            .collect()
+    }
+
+    pub fn render_page(&self, index: usize, target: TargetSize) -> Result<DecodedPage, String> {
         let page = self
             .pdf
             .pages()
@@ -39,12 +56,25 @@ impl PdfDocument {
         let w_pt = w_pt.max(1.0);
         let h_pt = h_pt.max(1.0);
 
-        let max_scale = 16.0_f32
-            .min(MAX_TEX_DIM as f32 / w_pt)
-            .min(MAX_TEX_DIM as f32 / h_pt);
-        let scale = (target_h as f32 / h_pt).max(0.1).min(max_scale);
+        let (max_scale, desired_scale, max_h_dim) = match target {
+            TargetSize::FitHeight(target_h) => {
+                let max_scale = 16.0_f32
+                    .min(MAX_TEX_DIM as f32 / w_pt)
+                    .min(MAX_TEX_DIM as f32 / h_pt);
+                (max_scale, target_h as f32 / h_pt, MAX_TEX_DIM as f32)
+            }
+            TargetSize::FitWidth(target_w) => {
+                let pixel_scale = (MAX_PDF_PIXELS / (w_pt * h_pt)).sqrt();
+                let max_scale = 16.0_f32
+                    .min(MAX_TEX_DIM as f32 / w_pt)
+                    .min(MAX_DECODE_DIM as f32 / h_pt)
+                    .min(pixel_scale);
+                (max_scale, target_w as f32 / w_pt, MAX_DECODE_DIM as f32)
+            }
+        };
+        let scale = desired_scale.max(0.1).min(max_scale);
         let max_src_w = (w_pt * max_scale).round().clamp(1.0, MAX_TEX_DIM as f32) as u32;
-        let max_src_h = (h_pt * max_scale).round().clamp(1.0, MAX_TEX_DIM as f32) as u32;
+        let max_src_h = (h_pt * max_scale).round().clamp(1.0, max_h_dim) as u32;
 
         let cache = RenderCache::new();
         let interp = InterpreterSettings::default();

@@ -1,5 +1,5 @@
 use crate::archive::{ComicArchive, ComicInfo};
-use crate::decode::{self, DecodedPage, DecodedPixels};
+use crate::decode::{self, DecodedPage, DecodedPixels, MAX_TEX_DIM, TILE_MAX_HEIGHT, TargetSize};
 use crate::epub::{self, EpubBook};
 use fast_image_resize::Resizer;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -12,7 +12,7 @@ use std::thread;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageJob {
     pub index: usize,
-    pub target_h: u32,
+    pub target: TargetSize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +27,8 @@ pub enum WorkerEvent {
         path: PathBuf,
         total_pages: usize,
         comic_info: Option<ComicInfo>,
+        #[allow(dead_code)] // Consumed in vertical/webtoon reading mode
+        page_dims: Option<Vec<[u32; 2]>>,
     },
     EpubOpened {
         generation: u64,
@@ -36,9 +38,9 @@ pub enum WorkerEvent {
     PageReady {
         generation: u64,
         index: usize,
-        target_h: u32,
+        target: TargetSize,
         src_size: [u32; 2],
-        image: egui::ColorImage,
+        images: Vec<egui::ColorImage>,
     },
     EpubImageReady {
         generation: u64,
@@ -53,7 +55,7 @@ pub enum WorkerEvent {
     PageError {
         generation: u64,
         index: usize,
-        target_h: u32,
+        target: TargetSize,
         message: String,
     },
     EpubImageError {
@@ -102,9 +104,9 @@ struct PoolState {
     generation: u64,
     doc: Option<ActiveDoc>,
     jobs: VecDeque<PageJob>,
-    wanted: HashMap<usize, u32>,
-    inflight: HashSet<(usize, u32)>,
-    sent: HashSet<(usize, u32)>,
+    wanted: HashMap<usize, TargetSize>,
+    inflight: HashSet<(usize, TargetSize)>,
+    sent: HashSet<(usize, TargetSize)>,
     epub_jobs: VecDeque<EpubImageJob>,
     epub_wanted: HashMap<String, u32>,
     epub_inflight: HashSet<(String, u32)>,
@@ -127,8 +129,8 @@ impl PoolState {
         match self.doc.as_ref()? {
             ActiveDoc::Comic(archive) => {
                 while let Some(job) = self.jobs.pop_front() {
-                    let key = (job.index, job.target_h);
-                    if self.wanted.get(&job.index).copied() != Some(job.target_h)
+                    let key = (job.index, job.target);
+                    if self.wanted.get(&job.index).copied() != Some(job.target)
                         || self.inflight.contains(&key)
                         || self.sent.contains(&key)
                     {
@@ -168,9 +170,9 @@ impl PoolState {
         if !self.running || self.generation != generation {
             return true;
         }
-        let stale = self.wanted.get(&job.index).copied() != Some(job.target_h);
+        let stale = self.wanted.get(&job.index).copied() != Some(job.target);
         if stale {
-            self.inflight.remove(&(job.index, job.target_h));
+            self.inflight.remove(&(job.index, job.target));
         }
         stale
     }
@@ -204,6 +206,45 @@ fn decoded_to_color_image(decoded: DecodedPage) -> egui::ColorImage {
         DecodedPixels::Rgb8(buf) => egui::ColorImage::from_rgb(size, &buf),
         DecodedPixels::Rgba8(buf) => egui::ColorImage::from_rgba_unmultiplied(size, &buf),
     }
+}
+
+/// Converts a decoded page into one texture image for normal pages, or seamlessly stacked
+/// vertical tiles (`<= TILE_MAX_HEIGHT`) when a tall webtoon strip exceeds `MAX_TEX_DIM`.
+fn decoded_to_color_tiles(decoded: DecodedPage) -> Vec<egui::ColorImage> {
+    if decoded.height <= MAX_TEX_DIM {
+        return vec![decoded_to_color_image(decoded)];
+    }
+
+    let w = decoded.width as usize;
+    let h = decoded.height as usize;
+    let tile_h = TILE_MAX_HEIGHT as usize;
+    let mut tiles = Vec::with_capacity(h.div_ceil(tile_h));
+    let mut y = 0;
+
+    while y < h {
+        let rows = (h - y).min(tile_h);
+        let size = [w, rows];
+        let img = match &decoded.pixels {
+            DecodedPixels::Luma8(buf) => {
+                egui::ColorImage::from_gray(size, &buf[y * w..(y + rows) * w])
+            }
+            DecodedPixels::Rgb8(buf) => {
+                let stride = w * 3;
+                egui::ColorImage::from_rgb(size, &buf[y * stride..(y + rows) * stride])
+            }
+            DecodedPixels::Rgba8(buf) => {
+                let stride = w * 4;
+                egui::ColorImage::from_rgba_unmultiplied(
+                    size,
+                    &buf[y * stride..(y + rows) * stride],
+                )
+            }
+        };
+        tiles.push(img);
+        y += rows;
+    }
+
+    tiles
 }
 
 fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
@@ -316,12 +357,14 @@ impl PageLoader {
                                 Ok(opened) => {
                                     let total_pages = opened.page_count();
                                     let comic_info = opened.comic_info().cloned();
+                                    let page_dims = opened.page_dimensions();
                                     st.doc = Some(ActiveDoc::Comic(Arc::new(opened)));
                                     let _ = event_tx.send(WorkerEvent::Opened {
                                         generation,
                                         path,
                                         total_pages,
                                         comic_info,
+                                        page_dims,
                                     });
                                     cv.notify_all();
                                     true
@@ -385,7 +428,7 @@ impl PageLoader {
 
                                 let decoded = match archive.render_page(
                                     job.index,
-                                    job.target_h,
+                                    job.target,
                                     &mut resizer,
                                     &check_stale,
                                 ) {
@@ -395,21 +438,21 @@ impl PageLoader {
                                         return Some(WorkerEvent::PageError {
                                             generation,
                                             index: job.index,
-                                            target_h: job.target_h,
+                                            target: job.target,
                                             message,
                                         });
                                     }
                                 };
 
                                 let src_size = [decoded.src_width, decoded.src_height];
-                                let image = decoded_to_color_image(decoded);
+                                let images = decoded_to_color_tiles(decoded);
 
                                 Some(WorkerEvent::PageReady {
                                     generation,
                                     index: job.index,
-                                    target_h: job.target_h,
+                                    target: job.target,
                                     src_size,
-                                    image,
+                                    images,
                                 })
                             });
 
@@ -422,7 +465,7 @@ impl PageLoader {
                                     WorkerEvent::PageError {
                                         generation,
                                         index: job.index,
-                                        target_h: job.target_h,
+                                        target: job.target,
                                         message: format!("Decode panicked: {what}"),
                                     }
                                 }
@@ -433,7 +476,7 @@ impl PageLoader {
                                 if st.is_stale(generation, job) {
                                     false
                                 } else {
-                                    let key = (job.index, job.target_h);
+                                    let key = (job.index, job.target);
                                     st.inflight.remove(&key);
                                     st.sent.insert(key);
                                     event_tx.send(event).is_ok()
@@ -480,7 +523,7 @@ impl PageLoader {
 
                                 let decoded = match decode::decode_and_downscale(
                                     &bytes,
-                                    job.target_h,
+                                    TargetSize::FitHeight(job.target_h),
                                     &mut resizer,
                                 ) {
                                     Ok(d) => d,
@@ -576,8 +619,8 @@ impl PageLoader {
             st.wanted.clear();
             st.jobs.clear();
             for job in desired {
-                st.wanted.insert(job.index, job.target_h);
-                let key = (job.index, job.target_h);
+                st.wanted.insert(job.index, job.target);
+                let key = (job.index, job.target);
                 if !st.inflight.contains(&key) && !st.sent.contains(&key) {
                     st.jobs.push_back(job);
                 }
@@ -638,16 +681,16 @@ impl PageLoader {
                 WorkerEvent::PageReady {
                     generation,
                     index,
-                    target_h,
+                    target,
                     ..
                 }
                 | WorkerEvent::PageError {
                     generation,
                     index,
-                    target_h,
+                    target,
                     ..
                 } if *generation == st.generation => {
-                    st.sent.remove(&(*index, *target_h));
+                    st.sent.remove(&(*index, *target));
                 }
                 WorkerEvent::EpubImageReady {
                     generation,
@@ -683,5 +726,90 @@ impl Drop for PageLoader {
             old.cancel();
         }
         cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_page_stays_single_tile() {
+        let page = DecodedPage {
+            pixels: DecodedPixels::Rgb8(vec![10, 20, 30, 40, 50, 60]),
+            width: 2,
+            height: 1,
+            src_width: 2,
+            src_height: 1,
+        };
+        let tiles = decoded_to_color_tiles(page);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].size, [2, 1]);
+        assert_eq!(tiles[0].pixels[0], egui::Color32::from_rgb(10, 20, 30));
+        assert_eq!(tiles[0].pixels[1], egui::Color32::from_rgb(40, 50, 60));
+    }
+
+    #[test]
+    fn tall_webtoon_strip_slices_into_seamless_tiles() {
+        let w = 2u32;
+        let h = 9000u32;
+        let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
+        // Mark row 0 (tile 0), row 4096 (tile 1 start), and row 8192 (tile 2 start).
+        for &(row, color) in &[
+            (0usize, [1u8, 2, 3]),
+            (4096usize, [40, 50, 60]),
+            (8192usize, [200, 210, 220]),
+        ] {
+            let off = row * (w as usize) * 3;
+            rgb[off..off + 3].copy_from_slice(&color);
+        }
+
+        let page = DecodedPage {
+            pixels: DecodedPixels::Rgb8(rgb),
+            width: w,
+            height: h,
+            src_width: w,
+            src_height: h,
+        };
+        let tiles = decoded_to_color_tiles(page);
+        assert_eq!(tiles.len(), 3);
+        assert_eq!(tiles[0].size, [2, 4096]);
+        assert_eq!(tiles[1].size, [2, 4096]);
+        assert_eq!(tiles[2].size, [2, 808]);
+        assert_eq!(tiles[0].pixels[0], egui::Color32::from_rgb(1, 2, 3));
+        assert_eq!(tiles[1].pixels[0], egui::Color32::from_rgb(40, 50, 60));
+        assert_eq!(tiles[2].pixels[0], egui::Color32::from_rgb(200, 210, 220));
+    }
+
+    #[test]
+    fn tall_luma_and_rgba_strips_slice_cleanly() {
+        let h = 8200usize;
+        let mut luma = vec![0u8; h];
+        luma[4096] = 180;
+        let luma_tiles = decoded_to_color_tiles(DecodedPage {
+            pixels: DecodedPixels::Luma8(luma),
+            width: 1,
+            height: h as u32,
+            src_width: 1,
+            src_height: h as u32,
+        });
+        assert_eq!(luma_tiles.len(), 3);
+        assert_eq!(luma_tiles[1].pixels[0], egui::Color32::from_gray(180));
+
+        let mut rgba = vec![0u8; h * 4];
+        rgba[8192 * 4..8192 * 4 + 4].copy_from_slice(&[12, 34, 56, 255]);
+        let rgba_tiles = decoded_to_color_tiles(DecodedPage {
+            pixels: DecodedPixels::Rgba8(rgba),
+            width: 1,
+            height: h as u32,
+            src_width: 1,
+            src_height: h as u32,
+        });
+        assert_eq!(rgba_tiles.len(), 3);
+        assert_eq!(rgba_tiles[2].size, [1, 8]);
+        assert_eq!(
+            rgba_tiles[2].pixels[0],
+            egui::Color32::from_rgba_unmultiplied(12, 34, 56, 255)
+        );
     }
 }
