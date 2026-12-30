@@ -135,25 +135,35 @@ impl CbzApp {
                                 ui.end_row();
 
                                 ui.label("EPUB font size:");
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.settings.epub_font_size,
-                                        12.0..=36.0,
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.settings.epub_font_size,
+                                            12.0..=36.0,
+                                        )
+                                        .step_by(1.0)
+                                        .suffix(" pt"),
                                     )
-                                    .step_by(1.0)
-                                    .suffix(" pt"),
-                                );
+                                    .changed()
+                                {
+                                    self.relayout_epub_anchored();
+                                }
                                 ui.end_row();
 
                                 ui.label("EPUB line spacing:");
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.settings.epub_line_height,
-                                        1.2..=2.2,
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.settings.epub_line_height,
+                                            1.2..=2.2,
+                                        )
+                                        .step_by(0.05)
+                                        .suffix("x"),
                                     )
-                                    .step_by(0.05)
-                                    .suffix("x"),
-                                );
+                                    .changed()
+                                {
+                                    self.relayout_epub_anchored();
+                                }
                                 ui.end_row();
 
                                 ui.label("EPUB layout:");
@@ -176,14 +186,19 @@ impl CbzApp {
                                 ui.end_row();
 
                                 ui.label("EPUB column width:");
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.settings.epub_max_width,
-                                        800.0..=1500.0,
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.settings.epub_max_width,
+                                            800.0..=1500.0,
+                                        )
+                                        .step_by(20.0)
+                                        .suffix(" px"),
                                     )
-                                    .step_by(20.0)
-                                    .suffix(" px"),
-                                );
+                                    .changed()
+                                {
+                                    self.relayout_epub_anchored();
+                                }
                                 ui.end_row();
                             });
                     });
@@ -194,9 +209,15 @@ impl CbzApp {
                     if ui.button("Reset Defaults").clicked() {
                         let prev_cols = self.settings.epub_columns;
                         let prev_font = self.settings.epub_font;
+                        let prev_size = self.settings.epub_font_size;
+                        let prev_lh = self.settings.epub_line_height;
+                        let prev_width = self.settings.epub_max_width;
                         self.settings = AppSettings::default();
                         if self.settings.epub_columns != prev_cols
                             || self.settings.epub_font != prev_font
+                            || (self.settings.epub_font_size - prev_size).abs() > f32::EPSILON
+                            || (self.settings.epub_line_height - prev_lh).abs() > f32::EPSILON
+                            || (self.settings.epub_max_width - prev_width).abs() > f32::EPSILON
                         {
                             self.relayout_epub_anchored();
                         }

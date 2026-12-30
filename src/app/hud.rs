@@ -55,9 +55,7 @@ impl CbzApp {
                         .on_hover_text("Decrease font size")
                         .clicked()
                     {
-                        self.settings.epub_font_size =
-                            (self.settings.epub_font_size - 1.0).clamp(12.0, 36.0);
-                        self.save_state();
+                        self.adjust_epub_font_size(-1.0);
                     }
                     ui.label(format!("{}pt", self.settings.epub_font_size.round() as u32));
                     if ui
@@ -65,9 +63,7 @@ impl CbzApp {
                         .on_hover_text("Increase font size")
                         .clicked()
                     {
-                        self.settings.epub_font_size =
-                            (self.settings.epub_font_size + 1.0).clamp(12.0, 36.0);
-                        self.save_state();
+                        self.adjust_epub_font_size(1.0);
                     }
 
                     ui.separator();

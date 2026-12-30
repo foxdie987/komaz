@@ -21,6 +21,17 @@ pub(super) fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubB
     let mut italic_depth: usize = 0;
     let mut quote_depth: usize = 0;
 
+    let flush_heading =
+        |heading_level: &mut Option<u8>, heading_buf: &mut String, blocks: &mut Vec<EpubBlock>| {
+            if let Some(level) = heading_level.take() {
+                let clean = collapse_ws(heading_buf).trim().to_string();
+                if !clean.is_empty() {
+                    blocks.push(EpubBlock::Heading { level, text: clean });
+                }
+            }
+            heading_buf.clear();
+        };
+
     let flush_paragraph =
         |spans: &mut Vec<TextSpan>, blocks: &mut Vec<EpubBlock>, blockquote: bool| {
             let trimmed = trim_spans(std::mem::take(spans));
@@ -87,15 +98,23 @@ pub(super) fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubB
                 } else {
                     match tag.as_str() {
                         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                            flush_heading(&mut heading_level, &mut heading_buf, &mut blocks);
                             flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                            bold_depth = 0;
+                            italic_depth = 0;
                             heading_level = tag[1..].parse::<u8>().ok();
-                            heading_buf.clear();
                         }
                         "p" | "div" | "li" | "section" | "article" => {
+                            flush_heading(&mut heading_level, &mut heading_buf, &mut blocks);
                             flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                            bold_depth = 0;
+                            italic_depth = 0;
                         }
                         "blockquote" => {
+                            flush_heading(&mut heading_level, &mut heading_buf, &mut blocks);
                             flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                            bold_depth = 0;
+                            italic_depth = 0;
                             quote_depth += 1;
                         }
                         "b" | "strong" => bold_depth += 1,
@@ -112,7 +131,10 @@ pub(super) fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubB
                             }
                         }
                         "hr" => {
+                            flush_heading(&mut heading_level, &mut heading_buf, &mut blocks);
                             flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                            bold_depth = 0;
+                            italic_depth = 0;
                             blocks.push(EpubBlock::Rule);
                         }
                         "img" | "image" => {
@@ -143,7 +165,10 @@ pub(super) fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubB
                         }
                     }
                     "hr" => {
+                        flush_heading(&mut heading_level, &mut heading_buf, &mut blocks);
                         flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                        bold_depth = 0;
+                        italic_depth = 0;
                         blocks.push(EpubBlock::Rule);
                     }
                     "img" | "image" => {
@@ -194,19 +219,19 @@ pub(super) fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubB
                 } else {
                     match tag.as_str() {
                         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                            if let Some(level) = heading_level.take() {
-                                let clean = collapse_ws(&heading_buf).trim().to_string();
-                                if !clean.is_empty() {
-                                    blocks.push(EpubBlock::Heading { level, text: clean });
-                                }
-                            }
-                            heading_buf.clear();
+                            flush_heading(&mut heading_level, &mut heading_buf, &mut blocks);
+                            bold_depth = 0;
+                            italic_depth = 0;
                         }
                         "p" | "div" | "li" | "section" | "article" => {
                             flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                            bold_depth = 0;
+                            italic_depth = 0;
                         }
                         "blockquote" => {
                             flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
+                            bold_depth = 0;
+                            italic_depth = 0;
                             quote_depth = quote_depth.saturating_sub(1);
                         }
                         "b" | "strong" => bold_depth = bold_depth.saturating_sub(1),
@@ -221,6 +246,7 @@ pub(super) fn parse_xhtml_chapter(bytes: &[u8], chapter_path: &str) -> Vec<EpubB
         buf.clear();
     }
 
+    flush_heading(&mut heading_level, &mut heading_buf, &mut blocks);
     flush_paragraph(&mut current_spans, &mut blocks, quote_depth > 0);
     blocks
 }
@@ -289,5 +315,33 @@ mod tests {
         };
         let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(joined, "東京へ");
+    }
+
+    #[test]
+    fn unclosed_inline_styles_and_headings_reset_at_block_boundaries() {
+        let html = br#"<html><body>
+<h1>Unclosed Heading
+<p>Start <i>italic <b>bold</p>
+<p>Plain next paragraph.</p>
+</body></html>"#;
+
+        let blocks = parse_xhtml_chapter(html, "OEBPS/ch1.xhtml");
+        assert_eq!(blocks.len(), 3);
+        assert!(
+            matches!(&blocks[0], EpubBlock::Heading { level: 1, text } if text == "Unclosed Heading")
+        );
+        let EpubBlock::Paragraph { spans: p1, .. } = &blocks[1] else {
+            panic!("expected first paragraph");
+        };
+        assert!(p1.iter().any(|s| s.italic));
+        assert!(p1.iter().any(|s| s.bold && s.italic));
+
+        let EpubBlock::Paragraph { spans: p2, .. } = &blocks[2] else {
+            panic!("expected second paragraph");
+        };
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].text, "Plain next paragraph.");
+        assert!(!p2[0].bold);
+        assert!(!p2[0].italic);
     }
 }

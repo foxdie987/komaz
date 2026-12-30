@@ -120,6 +120,8 @@ pub struct CbzApp {
     pending_epub_block: Option<usize>,
     epub_pending_scroll_y: Option<f32>,
     epub_jump_to_last_spread: bool,
+    epub_narrow_fallback: bool,
+    epub_pending_spread_delta: isize,
     epub_layout_cache: Option<EpubPageLayout>,
     logo_texture: Option<egui::TextureHandle>,
     cjk_fonts_loaded: bool,
@@ -192,6 +194,8 @@ impl CbzApp {
             pending_epub_block: None,
             epub_pending_scroll_y: None,
             epub_jump_to_last_spread: false,
+            epub_narrow_fallback: false,
+            epub_pending_spread_delta: 0,
             epub_layout_cache: None,
         };
 
@@ -283,7 +287,7 @@ impl CbzApp {
     fn is_epub_two_col(&self) -> bool {
         self.is_epub_mode()
             && self.settings.epub_columns == EpubColumns::Double
-            && self.epub_layout_cache.is_some()
+            && !self.epub_narrow_fallback
     }
 
     fn reset_epub_layout(&mut self) {
@@ -292,14 +296,19 @@ impl CbzApp {
         self.pending_epub_block = None;
         self.epub_pending_scroll_y = None;
         self.epub_jump_to_last_spread = false;
+        self.epub_pending_spread_delta = 0;
         self.epub_layout_cache = None;
         self.epub_scroll_to_top = true;
     }
 
     pub(super) fn relayout_epub_anchored(&mut self) {
+        if !self.is_epub_mode() {
+            return;
+        }
         let anchor = self.epub_anchor_block();
         self.epub_spread = 0;
         self.epub_jump_to_last_spread = false;
+        self.epub_pending_spread_delta = 0;
         self.epub_layout_cache = None;
         self.epub_pending_scroll_y = None;
         self.epub_current_block = anchor;
@@ -309,6 +318,15 @@ impl CbzApp {
         } else {
             self.pending_epub_block = None;
             self.epub_scroll_to_top = true;
+        }
+    }
+
+    pub(super) fn adjust_epub_font_size(&mut self, delta: f32) {
+        let next = (self.settings.epub_font_size + delta).clamp(12.0, 36.0);
+        if (next - self.settings.epub_font_size).abs() > f32::EPSILON {
+            self.settings.epub_font_size = next;
+            self.relayout_epub_anchored();
+            self.save_state();
         }
     }
 
@@ -383,8 +401,10 @@ impl CbzApp {
             return;
         }
         let target = chapter.min(self.total_pages - 1);
+        let jump_to_end = jump_to_end && self.is_epub_two_col();
         self.pending_epub_block = None;
         self.epub_pending_scroll_y = None;
+        self.epub_pending_spread_delta = 0;
         if target != self.current_page {
             self.current_page = target;
             self.epub_scroll_to_top = true;
@@ -427,6 +447,10 @@ impl CbzApp {
 
     fn next_page(&mut self) {
         if self.is_epub_two_col() {
+            if self.epub_layout_cache.is_none() {
+                self.epub_pending_spread_delta = self.epub_pending_spread_delta.saturating_add(1);
+                return;
+            }
             let total_spreads = self.epub_total_spreads();
             if self.epub_spread + 1 < total_spreads {
                 self.epub_spread += 1;
@@ -441,6 +465,10 @@ impl CbzApp {
 
     fn prev_page(&mut self) {
         if self.is_epub_two_col() {
+            if self.epub_layout_cache.is_none() {
+                self.epub_pending_spread_delta = self.epub_pending_spread_delta.saturating_sub(1);
+                return;
+            }
             if self.epub_spread > 0 {
                 self.epub_spread -= 1;
                 if self.current_epub_chapter_has_missing_images() {
@@ -1203,8 +1231,7 @@ impl CbzApp {
         if (zoom_delta - 1.0).abs() > f32::EPSILON {
             if self.is_epub_mode() {
                 let delta = if zoom_delta > 1.0 { 1.0 } else { -1.0 };
-                self.settings.epub_font_size =
-                    (self.settings.epub_font_size + delta).clamp(12.0, 36.0);
+                self.adjust_epub_font_size(delta);
             } else {
                 self.apply_zoom(zoom_delta);
             }

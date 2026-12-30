@@ -480,7 +480,6 @@ impl PageLoader {
 
                                 let decoded = match decode::decode_and_downscale(
                                     &bytes,
-                                    0,
                                     job.target_h,
                                     &mut resizer,
                                 ) {

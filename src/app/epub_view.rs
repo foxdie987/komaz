@@ -353,6 +353,7 @@ impl CbzApp {
         };
 
         if use_two_col {
+            self.epub_narrow_fallback = false;
             self.epub_pending_scroll_y = None;
 
             let two_col_max_width = max_width * 1.25;
@@ -374,6 +375,38 @@ impl CbzApp {
                 self.epub_jump_to_last_spread = false;
             } else {
                 self.epub_spread = self.epub_spread.min(total_spreads.saturating_sub(1));
+            }
+
+            // Apply any spread turn pressed on the frame before layout was built.
+            let spread_delta = std::mem::take(&mut self.epub_pending_spread_delta);
+            if spread_delta > 0 {
+                let step = spread_delta as usize;
+                if self.epub_spread.saturating_add(step) < total_spreads {
+                    self.epub_spread += step;
+                    if self.current_epub_chapter_has_missing_images() {
+                        self.sync_epub_images();
+                    }
+                } else if current + 1 < total {
+                    self.go_to_epub_chapter(current + 1, false);
+                    ctx.request_repaint();
+                    return;
+                } else {
+                    self.epub_spread = total_spreads.saturating_sub(1);
+                }
+            } else if spread_delta < 0 {
+                let step = spread_delta.unsigned_abs();
+                if self.epub_spread >= step {
+                    self.epub_spread -= step;
+                    if self.current_epub_chapter_has_missing_images() {
+                        self.sync_epub_images();
+                    }
+                } else if current > 0 {
+                    self.go_to_epub_chapter(current - 1, true);
+                    ctx.request_repaint();
+                    return;
+                } else {
+                    self.epub_spread = 0;
+                }
             }
             let spread = self.epub_spread;
             if let Some(block) = self
@@ -623,16 +656,30 @@ impl CbzApp {
             return;
         }
 
+        // 1-column scroll mode never uses 2-column spread jumps.
+        self.epub_narrow_fallback = self.settings.epub_columns == EpubColumns::Double;
+        self.epub_jump_to_last_spread = false;
+        let pending_delta = std::mem::take(&mut self.epub_pending_spread_delta);
+
         // Preserve reading anchor when falling back from 2-column to 1-column scroll on narrow windows.
         if self.epub_layout_cache.is_some() || self.epub_spread != 0 {
             let anchor = self.epub_anchor_block();
             self.epub_layout_cache = None;
             self.epub_spread = 0;
-            self.epub_jump_to_last_spread = false;
             self.epub_current_block = anchor;
             if self.pending_epub_block.is_none() && anchor > 0 {
                 self.pending_epub_block = Some(anchor);
             }
+        }
+
+        if pending_delta > 0 && current + 1 < total {
+            self.go_to_epub_chapter(current + 1, false);
+            ctx.request_repaint();
+            return;
+        } else if pending_delta < 0 && current > 0 {
+            self.go_to_epub_chapter(current - 1, false);
+            ctx.request_repaint();
+            return;
         }
 
         // 1-Column continuous scroll mode
