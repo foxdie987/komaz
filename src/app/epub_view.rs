@@ -605,7 +605,7 @@ impl CbzApp {
                             let section_label = epub.book.section_label(current, 48);
                             let footer_label = if is_illustration {
                                 format!(
-                                    "{section_label}  •  Illustration ({} / {})",
+                                    "{section_label}  •  Spread {} / {}  •  Illustration",
                                     spread + 1,
                                     total_spreads
                                 )

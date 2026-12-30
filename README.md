@@ -24,7 +24,7 @@ To keep the app fast, lean, and maintainable, the following are **intentional no
 - **Comics, Manga & PDF**:
   - Opens `.cbz`, `.cbr`, `.cb7`, `.7z`, `.zip`, `.rar`, and `.pdf` files containing `JPG`, `JPEG`, `PNG`, `WebP`, `GIF`, or `BMP` images, with magic-byte format detection, `__MACOSX/` filtering, natural page sorting (`natord`), and `ComicInfo.xml` title metadata.
   - **Pure-Rust PDF Rendering**: Renders `.pdf` pages natively via `hayro` with zero external DLLs and automatically re-renders crisp vector detail when zooming in.
-  - **Single & Double-Page Spreads**: Switch seamlessly between 1-page and 2-page views with aligned spread navigation.
+  - **Single, Double-Page & Vertical / Webtoon Layouts**: Switch seamlessly between 1-page, 2-page spreads (`D`), and a continuous **Vertical / Webtoon** strip view (`V`) with width-fitted decoding, seamless tall-strip texture tiling, configurable viewport width (`40%–100%`) and page gap (`0–24 px`), and zero-jump scroll compensation.
   - **LTR & RTL Support**: Flip reading direction for Western comics (Left-to-Right) or manga (Right-to-Left), updating both spread layout and navigation controls.
 - **Reflowable EPUB & Light Novel Reader**:
   - Supports EPUB 2 & EPUB 3 books with OPF metadata, `nav.xhtml` / `toc.ncx` **Chapters** sidebar (auto-scrolling to the active chapter and dismissible with `Esc`), headings, styled paragraphs, blockquotes, scene-break rules, and illustrations.
@@ -36,7 +36,7 @@ To keep the app fast, lean, and maintainable, the following are **intentional no
   - Bounded distance-evicting VRAM cache (up to 32 pages / 256 MiB) with dynamic forward prefetching, parallel ZIP/non-solid 7z reads, persistent streaming for large solid `.cb7`/`.cbr` archives, and persistent ZIP indexing for EPUB resources.
 - **Distraction-Free UI & Navigation**:
   - Toggleable HUD with a hover-to-reveal `Show HUD` button, fullscreen mode, and an auto-hiding bottom page/chapter slider (with an **Always show** docked option that automatically clears out of the way when the EPUB Chapters sidebar is open).
-  - Choose between **Click Zones** (default—left/right 35% on comics & PDFs, outer side margins on EPUB prose to keep text selection unobstructed, and 25% side zones on full-page EPUB illustrations) or **Arrow Buttons** in Settings.
+  - Choose between **Click Zones** (default—left/right 35% to flip pages on comics & PDFs or scroll up/down ~85% screen in Vertical mode, outer side margins on EPUB prose to keep text selection unobstructed, and 25% side zones on full-page EPUB illustrations) or **Arrow Buttons** in Settings.
   - **Zoom & Pan**: Smooth zoom via `Ctrl + Scroll` (or toolbar `-` / `100%` / `+` buttons) with configurable sensitivity, plus clamped panning (`Ctrl + Mouse Drag` or `Mouse Drag`).
 - **Flexible Opening & Portable Resume**:
   - Open files via the native file dialog, drag-and-drop onto the window, CLI arguments, or OS file associations ("Open with").
@@ -47,18 +47,20 @@ To keep the app fast, lean, and maintainable, the following are **intentional no
 | Action | Shortcut / Input |
 | :--- | :--- |
 | **Open File** | `Ctrl + O` or Drag & Drop onto window |
-| **Next Page / Spread** | `Space`, `Right Arrow` (LTR), `Left Arrow` (RTL), or Click Right |
-| **Previous Page / Spread** | `Backspace`, `Left Arrow` (LTR), `Right Arrow` (RTL), or Click Left |
+| **Next Page / Spread (or Scroll Down)** | `Space`, `PageDown`, `Right Arrow` (LTR), `Left Arrow` (RTL), or Click Right |
+| **Previous Page / Spread (or Scroll Up)** | `Backspace`, `PageUp`, `Left Arrow` (LTR), `Right Arrow` (RTL), or Click Left |
+| **Scroll Up / Down (Vertical Mode)** | `Up Arrow` / `Down Arrow` or Mouse Wheel |
 | **First / Last Page (or Chapter)** | `Home` / `End` |
 | **Toggle 1-Page / 2-Page (or 1-Col / 2-Col EPUB)** | `D` |
-| **Toggle LTR / RTL Direction** | `M` *(comics & PDF)* |
+| **Toggle Vertical / Webtoon Mode** | `V` *(comics & PDF)* |
+| **Toggle LTR / RTL Direction** | `M` *(paged comics & PDF)* |
 | **Toggle Fullscreen** | `F` or `F11` |
 | **Toggle HUD** | `H` |
 | **Toggle Settings** | `Ctrl + ,` |
 | **Toggle About & Hotkeys** | `F1` |
 | **Zoom In / Out (or EPUB Font Size)** | `Ctrl + Mouse Wheel` |
 | **Pan** | `Ctrl + Mouse Drag` *(or `Mouse Drag` in Settings)* |
-| **Close Dialog / Chapters / Exit Fullscreen / Reset View** | `Esc` |
+| **Close Dialog / Chapters / Exit Fullscreen / Reset View (comics & PDF)** | `Esc` |
 
 ## Download
 
@@ -94,24 +96,29 @@ cargo run --release -- /path/to/file.cbz
 
 - `src/main.rs` — Application entry point, window icon loading, CLI argument handling, and `eframe` configuration.
 - `src/app/` — UI and application state modules:
-  - `mod.rs` — `CbzApp` state, navigation, worker event handling, prefetching, GPU upload pacing, and input dispatch.
-  - `canvas.rs` — Comic/PDF rendering canvas, 1-page/2-page spreads, zoom/pan clamping, click zones, hover arrows, and welcome screen with resume prompt.
+  - `mod.rs` — `CbzApp` and typed `ActiveDocument` (`ComicViewState` / `EpubViewState`), navigation, worker event handling, prefetching, debounced state saves, GPU upload pacing, and input dispatch.
+  - `canvas.rs` — Paged comic/PDF rendering canvas, 1-page/2-page spreads, zoom/pan clamping, click zones, hover arrows, and welcome screen with resume prompt.
+  - `vertical_view.rs` — Virtualized continuous Vertical / Webtoon reader with per-page dimension tracking, zero-jump scroll compensation, zoom/resize anchoring, and repurposed click-zone scrolling.
   - `epub_view.rs` — Reflowable EPUB reader, 2-column/1-column layouts, margin-aware click zones, automatic 1-page illustration spreads, position anchoring, and auto-scrolling Chapters TOC sidebar.
   - `hud.rs` — Adaptive top toolbar, floating `Show HUD` button, and docked/hover bottom page & chapter slider.
   - `dialogs.rs` — Scrollable Settings and About windows.
   - `fonts.rs` — Cross-platform OS font loader (UI sans, dedicated Georgia/serif EPUB family, symbols, and lazy CJK fallback).
+- `src/archive/` — Modular multi-format archive backend:
+  - `mod.rs` — `ComicArchive`, `RawByteCache`, magic-byte format detection, natural sorting, and ordinal mapping.
+  - `zip.rs`, `sevenz.rs`, `rar.rs` — Parallel ZIP/non-solid 7z readers, small solid 7z RAM cache, and large solid 7z/RAR streaming.
+  - `stream.rs` — Persistent solid-archive streamer state machine with forward lookahead, rewind, and recoverable errors.
+  - `comic_info.rs` — `ComicInfo.xml` metadata parser.
 - `src/epub/` — Modular EPUB 2/3 parser with persistent ZIP indexing:
   - `mod.rs` — `EpubBook`, public block/chapter types, `is_epub`, section label helpers, and shared ZIP/XML/path utilities.
   - `package.rs` — OPF metadata/manifest/spine parser and EPUB 3 `nav` / EPUB 2 `toc.ncx` TOC parsers.
   - `chapters.rs` — Mid-chapter split merging, front/back matter filtering, and sequential chapter numbering.
   - `xhtml.rs` — XHTML-to-block parser (headings, styled spans, blockquotes, images, rules, `<ruby>` handling).
-- `src/archive.rs` — Multi-format archive backend (CBZ/ZIP, CB7/7Z, CBR/RAR, PDF), magic-byte detection, natural sorting, `ComicInfo.xml` parsing, parallel readers, and solid-archive streaming.
-- `src/decode.rs` — Image decoding and SIMD Lanczos3 downscaling (`fast_image_resize`).
-- `src/cache.rs` — Bounded display-resolution VRAM `PageCache` with distance-based eviction and re-decode thresholds.
-- `src/pdf.rs` — Pure-Rust PDF rendering backend powered by `hayro`.
-- `src/loader.rs` — Dedicated archive opener thread and multi-threaded decode worker pool with generation tracking and stale-job cancellation.
-- `src/hotkeys.rs` — Centralized keybind definitions, RTL-aware input polling, and formatted shortcut labels for the HUD and About dialog.
-- `src/state.rs` — Portable persistence for user settings (`EpubFont`, `ReaderTheme`, `EpubColumns`, etc.) and resume history (`config/komaz_state.json`) via `serde` and `serde_json`.
+- `src/decode.rs` — Image decoding with explicit `image::Limits` and SIMD Lanczos3 height/width downscaling (`fast_image_resize`).
+- `src/cache.rs` — Bounded display-resolution VRAM `PageCache` supporting single and vertically tiled textures, distance-based eviction, and cross-mode re-decode thresholds.
+- `src/pdf.rs` — Pure-Rust PDF rendering backend powered by `hayro` with a pooled warm `RenderCache` worker backend.
+- `src/loader.rs` — Dedicated archive opener thread and multi-threaded decode/tiling worker pool with generation tracking and stale-job cancellation.
+- `src/hotkeys.rs` — Centralized keybind definitions, modifier filtering, RTL-aware input polling, and formatted shortcut labels for the HUD and About dialog.
+- `src/state.rs` — Atomic, per-field resilient portable persistence for user settings and resume history (`config/komaz_state.json`) via `serde` and `serde_json`.
 
 ## License
 

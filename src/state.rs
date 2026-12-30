@@ -106,6 +106,8 @@ pub struct AppSettings {
     pub page_nav_mode: PageNavMode,
     pub always_show_slider: bool,
     pub resume_mode: ResumeMode,
+    pub vertical_width_pct: f32,
+    pub vertical_page_gap: f32,
     pub epub_theme: ReaderTheme,
     pub epub_font: EpubFont,
     pub epub_columns: EpubColumns,
@@ -122,6 +124,8 @@ impl Default for AppSettings {
             page_nav_mode: PageNavMode::ClickZones,
             always_show_slider: false,
             resume_mode: ResumeMode::Prompt,
+            vertical_width_pct: 80.0,
+            vertical_page_gap: 0.0,
             epub_theme: ReaderTheme::Dark,
             epub_font: EpubFont::Sans,
             epub_columns: EpubColumns::Double,
@@ -211,6 +215,18 @@ impl AppState {
             3.0,
             defaults.zoom_sensitivity,
         );
+        self.settings.vertical_width_pct = sanitize(
+            self.settings.vertical_width_pct,
+            40.0,
+            100.0,
+            defaults.vertical_width_pct,
+        );
+        self.settings.vertical_page_gap = sanitize(
+            self.settings.vertical_page_gap,
+            0.0,
+            24.0,
+            defaults.vertical_page_gap,
+        );
         self.settings.epub_font_size = sanitize(
             self.settings.epub_font_size,
             12.0,
@@ -283,6 +299,8 @@ fn parse_settings_from_object(obj: &Map<String, Value>) -> AppSettings {
         page_nav_mode,
         always_show_slider,
         resume_mode,
+        vertical_width_pct,
+        vertical_page_gap,
         epub_theme,
         epub_font,
         epub_columns,
@@ -297,6 +315,8 @@ fn parse_settings_from_object(obj: &Map<String, Value>) -> AppSettings {
         page_nav_mode: parse_field(obj, "page_nav_mode", page_nav_mode),
         always_show_slider: parse_field(obj, "always_show_slider", always_show_slider),
         resume_mode: parse_field(obj, "resume_mode", resume_mode),
+        vertical_width_pct: parse_field(obj, "vertical_width_pct", vertical_width_pct),
+        vertical_page_gap: parse_field(obj, "vertical_page_gap", vertical_page_gap),
         epub_theme: parse_field(obj, "epub_theme", epub_theme),
         epub_font: parse_field(obj, "epub_font", epub_font),
         epub_columns: parse_field(obj, "epub_columns", epub_columns),
@@ -345,6 +365,8 @@ mod tests {
                 "zoom_sensitivity": "not_a_number",
                 "pan_mode": "Drag",
                 "always_show_slider": true,
+                "vertical_width_pct": 15.0,
+                "vertical_page_gap": 12.0,
                 "epub_theme": "Solarized",
                 "epub_font": "Serif",
                 "epub_font_size": 99.0
@@ -359,6 +381,8 @@ mod tests {
         assert_eq!(state.settings.zoom_sensitivity, defaults.zoom_sensitivity);
         assert_eq!(state.settings.pan_mode, PanMode::Drag);
         assert!(state.settings.always_show_slider);
+        assert_eq!(state.settings.vertical_width_pct, 40.0);
+        assert_eq!(state.settings.vertical_page_gap, 12.0);
         assert_eq!(state.settings.epub_theme, defaults.epub_theme);
         assert_eq!(state.settings.epub_font, EpubFont::Serif);
         assert_eq!(state.settings.epub_font_size, 36.0);

@@ -95,6 +95,38 @@ impl CbzApp {
                                 });
                                 ui.end_row();
 
+                                ui.label("Vertical width:");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.settings.vertical_width_pct,
+                                            40.0..=100.0,
+                                        )
+                                        .step_by(5.0)
+                                        .suffix("%"),
+                                    )
+                                    .changed()
+                                {
+                                    self.on_vertical_width_changed();
+                                }
+                                ui.end_row();
+
+                                ui.label("Vertical page gap:");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.settings.vertical_page_gap,
+                                            0.0..=24.0,
+                                        )
+                                        .step_by(2.0)
+                                        .suffix(" px"),
+                                    )
+                                    .changed()
+                                {
+                                    self.anchor_vertical_view();
+                                }
+                                ui.end_row();
+
                                 ui.label("EPUB theme:");
                                 ui.horizontal(|ui| {
                                     ui.radio_value(
@@ -212,6 +244,8 @@ impl CbzApp {
                         let prev_size = self.settings.epub_font_size;
                         let prev_lh = self.settings.epub_line_height;
                         let prev_width = self.settings.epub_max_width;
+                        let prev_v_width = self.settings.vertical_width_pct;
+                        let prev_v_gap = self.settings.vertical_page_gap;
                         self.settings = AppSettings::default();
                         if self.settings.epub_columns != prev_cols
                             || self.settings.epub_font != prev_font
@@ -220,6 +254,13 @@ impl CbzApp {
                             || (self.settings.epub_max_width - prev_width).abs() > f32::EPSILON
                         {
                             self.relayout_epub_anchored();
+                        }
+                        if (self.settings.vertical_width_pct - prev_v_width).abs() > f32::EPSILON {
+                            self.on_vertical_width_changed();
+                        } else if (self.settings.vertical_page_gap - prev_v_gap).abs()
+                            > f32::EPSILON
+                        {
+                            self.anchor_vertical_view();
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

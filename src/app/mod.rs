@@ -35,9 +35,8 @@ const EPUB_PREFETCH_PREV_IMAGES: usize = 2;
 const MIN_TARGET_H: u32 = 256;
 const ZOOM_SETTLE: Duration = Duration::from_millis(150);
 const STATE_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
-const DEFAULT_VERTICAL_WIDTH_PCT: f32 = 80.0;
-const DEFAULT_VERTICAL_PAGE_GAP: f32 = 0.0;
 const VERTICAL_SCROLL_STEP_FRAC: f32 = 0.85;
+const VERTICAL_LINE_STEP_FRAC: f32 = 0.18;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpreadMode {
@@ -601,11 +600,31 @@ impl CbzApp {
     }
 
     pub(super) fn vertical_width_pct(&self) -> f32 {
-        DEFAULT_VERTICAL_WIDTH_PCT
+        self.settings.vertical_width_pct
     }
 
     pub(super) fn vertical_page_gap(&self) -> f32 {
-        DEFAULT_VERTICAL_PAGE_GAP
+        self.settings.vertical_page_gap
+    }
+
+    pub(super) fn anchor_vertical_view(&mut self) {
+        if self.spread_mode == SpreadMode::Vertical
+            && let ActiveDocument::Comic(comic) = &mut self.doc
+            && let Some(snap) = comic.vertical_last_anchor
+        {
+            comic.vertical_pending_anchor = Some(VerticalAnchor::KeepPoint {
+                page: snap.focal_page,
+                frac: snap.focal_frac,
+                viewport_y: snap.focal_viewport_y,
+            });
+        }
+    }
+
+    pub(super) fn on_vertical_width_changed(&mut self) {
+        self.anchor_vertical_view();
+        if self.spread_mode == SpreadMode::Vertical {
+            self.mark_view_dirty();
+        }
     }
 
     pub(super) fn mark_state_dirty(&mut self) {
@@ -659,11 +678,11 @@ impl CbzApp {
         self.sync_cache();
     }
 
-    fn scroll_vertical_by(&mut self, direction: f32) {
+    fn scroll_vertical_by(&mut self, delta_frac: f32) {
         if let ActiveDocument::Comic(comic) = &mut self.doc {
-            let step = comic.vertical_last_viewport_h.max(200.0) * VERTICAL_SCROLL_STEP_FRAC;
-            let target = (comic.vertical_scroll_y + direction * step)
-                .clamp(0.0, comic.vertical_last_max_scroll);
+            let step = comic.vertical_last_viewport_h.max(200.0) * delta_frac;
+            let target =
+                (comic.vertical_scroll_y + step).clamp(0.0, comic.vertical_last_max_scroll);
             comic.vertical_pending_scroll_y = Some(target);
         }
     }
@@ -862,7 +881,7 @@ impl CbzApp {
         match action {
             NextAction::None => {}
             NextAction::SyncEpubImages => self.sync_epub_images(),
-            NextAction::ScrollVertical => self.scroll_vertical_by(1.0),
+            NextAction::ScrollVertical => self.scroll_vertical_by(VERTICAL_SCROLL_STEP_FRAC),
             NextAction::GoToPage(target) => self.go_to_page(target),
         }
     }
@@ -914,7 +933,7 @@ impl CbzApp {
         match action {
             PrevAction::None => {}
             PrevAction::SyncEpubImages => self.sync_epub_images(),
-            PrevAction::ScrollVertical => self.scroll_vertical_by(-1.0),
+            PrevAction::ScrollVertical => self.scroll_vertical_by(-VERTICAL_SCROLL_STEP_FRAC),
             PrevAction::EpubChapterEnd(ch) => self.go_to_epub_chapter(ch, true),
             PrevAction::GoToPage(target) => self.go_to_page(target),
         }
@@ -1563,6 +1582,17 @@ impl CbzApp {
                 Action::Open => self.pick_file(),
                 Action::NextPage => self.next_page(),
                 Action::PrevPage => self.prev_page(),
+                Action::ScrollUp
+                    if !self.doc.is_epub() && self.spread_mode == SpreadMode::Vertical =>
+                {
+                    self.scroll_vertical_by(-VERTICAL_LINE_STEP_FRAC);
+                }
+                Action::ScrollDown
+                    if !self.doc.is_epub() && self.spread_mode == SpreadMode::Vertical =>
+                {
+                    self.scroll_vertical_by(VERTICAL_LINE_STEP_FRAC);
+                }
+                Action::ScrollUp | Action::ScrollDown => {}
                 Action::FirstPage => self.go_to_page(0),
                 Action::LastPage => self.go_to_last_page(),
                 Action::ToggleSpread => {

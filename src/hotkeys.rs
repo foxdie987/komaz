@@ -3,6 +3,8 @@ pub enum Action {
     Open,
     NextPage,
     PrevPage,
+    ScrollUp,
+    ScrollDown,
     FirstPage,
     LastPage,
     ToggleSpread,
@@ -25,15 +27,15 @@ pub struct Keybind {
 pub const KEYBINDS: &[Keybind] = &[
     Keybind {
         action: Action::NextPage,
-        keys: &[egui::Key::Space],
+        keys: &[egui::Key::Space, egui::Key::PageDown],
         ctrl: false,
-        description: "Next page",
+        description: "Next page (or scroll down in Vertical)",
     },
     Keybind {
         action: Action::PrevPage,
-        keys: &[egui::Key::Backspace],
+        keys: &[egui::Key::Backspace, egui::Key::PageUp],
         ctrl: false,
-        description: "Previous page",
+        description: "Previous page (or scroll up in Vertical)",
     },
     Keybind {
         action: Action::FirstPage,
@@ -81,7 +83,7 @@ pub const KEYBINDS: &[Keybind] = &[
         action: Action::Escape,
         keys: &[egui::Key::Escape],
         ctrl: false,
-        description: "Close dialog / Exit fullscreen / Reset view",
+        description: "Close dialog / Chapters / Exit fullscreen / Reset view",
     },
     Keybind {
         action: Action::Open,
@@ -133,6 +135,12 @@ pub fn poll_actions(ctx: &egui::Context, rtl_mode: bool) -> Vec<Action> {
                     Action::PrevPage
                 });
             }
+            if i.key_pressed(egui::Key::ArrowUp) {
+                actions.push(Action::ScrollUp);
+            }
+            if i.key_pressed(egui::Key::ArrowDown) {
+                actions.push(Action::ScrollDown);
+            }
         }
 
         for kb in KEYBINDS {
@@ -140,7 +148,12 @@ pub fn poll_actions(ctx: &egui::Context, rtl_mode: bool) -> Vec<Action> {
                 if has_widget_focus
                     && matches!(
                         k,
-                        egui::Key::Space | egui::Key::Backspace | egui::Key::Home | egui::Key::End
+                        egui::Key::Space
+                            | egui::Key::Backspace
+                            | egui::Key::PageUp
+                            | egui::Key::PageDown
+                            | egui::Key::Home
+                            | egui::Key::End
                     )
                 {
                     return false;
@@ -169,10 +182,13 @@ pub fn primary_label(action: Action) -> String {
 
 /// Builds the complete hotkey reference list for the About dialog.
 pub fn about_rows(ctrl_pan: bool, click_zones: bool) -> Vec<(String, &'static str)> {
-    let mut rows = vec![(
-        "Left / Right".to_string(),
-        "Previous / Next page (flips in RTL)",
-    )];
+    let mut rows = vec![
+        (
+            "Left / Right".to_string(),
+            "Previous / Next page (flips in RTL)",
+        ),
+        ("Up / Down".to_string(), "Scroll up / down (Vertical mode)"),
+    ];
 
     for kb in KEYBINDS {
         let keys = kb
@@ -187,7 +203,7 @@ pub fn about_rows(ctrl_pan: bool, click_zones: bool) -> Vec<(String, &'static st
     if click_zones {
         rows.push((
             "Click Left / Right".to_string(),
-            "Previous / Next page (flips in RTL)",
+            "Previous / Next page (or scroll in Vertical)",
         ));
     }
     rows.push((

@@ -163,9 +163,9 @@ impl CbzApp {
                             let l_sz = l_page.size_vec2();
                             let r_sz = r_page.size_vec2();
 
-                            let norm_l_w = l_sz.x / l_sz.y;
-                            let norm_r_w = r_sz.x / r_sz.y;
-                            let combined_aspect = norm_l_w + norm_r_w;
+                            let norm_l_w = l_sz.x / l_sz.y.max(1.0);
+                            let norm_r_w = r_sz.x / r_sz.y.max(1.0);
+                            let combined_aspect = (norm_l_w + norm_r_w).max(0.01);
 
                             let avail = egui::vec2((rect.width() - gap).max(1.0), rect.height());
                             let base_h = (avail.y).min(avail.x / combined_aspect) * comic.zoom;
